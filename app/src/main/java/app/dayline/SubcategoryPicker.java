@@ -65,6 +65,14 @@ public final class SubcategoryPicker extends JournalActivity {
     private void choose(Long id) {
         if (switching) return;
         switching = true;
+        long request = getIntent().getLongExtra(Breaks.EXTRA_REQUEST_ID, 0);
+        if (request != 0) {
+            Breaks.take(this, request, id, changed -> {
+                if (!changed) message("Напоминание уже изменилось");
+                finish();
+            });
+            return;
+        }
         background(() -> id == null
                 ? Tracker.switchFromWidget(this, type, expected, latest, System.currentTimeMillis())
                 : Tracker.selectSubject(this, type, id, expected, latest, System.currentTimeMillis()),

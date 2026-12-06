@@ -85,6 +85,8 @@ public final class MainActivity extends Activity {
     private int requestedLimit = PAGE_SIZE;
     private int scrollPosition;
     private int scrollTop;
+    private boolean hasDetachedTasks;
+    private long journalRevision;
     private int refreshVersion;
     private AlertDialog commentDialog;
     private EditText commentInput;
@@ -208,14 +210,18 @@ public final class MainActivity extends Activity {
             try {
                 var dao = Journal.get(context).dao();
                 List<Category> categories = dao.categories();
+                long revision = dao.latestEventId();
                 Entry current = dao.active();
                 // One extra row detects another page; a possible open entry is shown in its own card.
                 List<Entry> entries = new ArrayList<>(dao.recent(limit + 2));
                 entries.removeIf(entry -> entry.endTs == null);
                 List<String> types = dao.typesWithSubcategories();
+                boolean detached = !dao.detachedDrafts().isEmpty();
                 DayDraft draft = dao.pendingDraft();
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
+                    hasDetachedTasks = detached;
+                    journalRevision = revision;
                     subjectTypes.clear();
                     subjectTypes.addAll(types);
                     render(categories, current, entries, draft, limit);
@@ -266,6 +272,8 @@ public final class MainActivity extends Activity {
         if (draft != null) {
             add(header, button(this, "Незакрытые задачи на завтра", false, () -> openDraft(draft.id)), 12);
         }
+        if (hasDetachedTasks) add(header, button(this, "Списки задач из удалённых записей", false,
+                () -> startActivity(new Intent(this, DayTasksActivity.class))), 8);
         add(header, button(this, "Темы для психолога", false,
                 () -> startActivity(new Intent(this, TopicActivity.class))), 8);
         add(header, text(this, "Лента событий", 21, INK, true), 22);
@@ -327,7 +335,7 @@ public final class MainActivity extends Activity {
                     running, () -> {
                 if (pick) {
                     notificationPromptPending = true;
-                    startActivity(SubcategoryPicker.intent(this, category.type, active == null ? 0 : active.id, -1));
+                    startActivity(SubcategoryPicker.intent(this, category.type, active == null ? 0 : active.id, journalRevision));
                 } else switchActivity(category.type);
             });
             control.setMinHeight(dp(this, 72));

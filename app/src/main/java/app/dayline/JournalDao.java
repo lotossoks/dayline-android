@@ -73,7 +73,7 @@ public abstract class JournalDao {
     @Query("SELECT * FROM event WHERE id = :id")
     public abstract Entry entry(long id);
 
-    @Query("SELECT coalesce(max(id), 0) FROM event")
+    @Query("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'), 0)")
     public abstract long latestEventId();
 
     @Query("""
@@ -87,7 +87,7 @@ public abstract class JournalDao {
     @Insert
     abstract long insertEvent(Entry entry);
 
-    @Query("UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=1 WHERE id=:id AND end_ts IS NOT NULL")
+    @Query("UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL THEN 1 ELSE calendar_pending END WHERE id=:id AND end_ts IS NOT NULL")
     abstract void editClosed(long id, String type, Long subject, String name, long start, long end, String comment);
 
     @Transaction
@@ -305,6 +305,9 @@ public abstract class JournalDao {
         }
         return (double) marked.size() / days;
     }
+
+    @Query("SELECT * FROM day_draft WHERE detached_end IS NOT NULL ORDER BY detached_end DESC,id DESC")
+    public abstract List<DayDraft> detachedDrafts();
 
     @Query("SELECT * FROM day_draft WHERE state = 0 ORDER BY id DESC LIMIT 1")
     public abstract DayDraft pendingDraft();

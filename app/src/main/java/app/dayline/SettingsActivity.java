@@ -147,9 +147,10 @@ public final class SettingsActivity extends JournalActivity {
         }
         AlertDialog dlg = new AlertDialog.Builder(this).setTitle(fresh ? "Новая категория" : existing.name).setView(scroll)
                 .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
-        if (!fresh) dlg.setButton(AlertDialog.BUTTON_NEUTRAL, "Подкатегории", (dialog, which) -> startActivity(
-                new Intent(this, SubcategorySettings.class).putExtra("type", existing.type).putExtra("name", existing.name)));
+        if (!fresh) dlg.setButton(AlertDialog.BUTTON_NEUTRAL, "Подкатегории", (dialog, which) -> {});
         dlg.show();
+        if (!fresh) dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> startActivity(
+                new Intent(this, SubcategorySettings.class).putExtra("type", existing.type).putExtra("name", existing.name)));
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String label = name.getText().toString().trim(), hex = color.getText().toString().trim();
             if (label.isEmpty()) { name.setError("Введите название"); return; }

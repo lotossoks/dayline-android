@@ -83,7 +83,14 @@ public final class BreakSliderChecks {
             Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(BreakActivity.class.getName(), null, false);
             Activity dismissed;
             try {
-                action.send();
+                try (var expanded = new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                        instrumentation.getUiAutomation().executeShellCommand("cmd statusbar expand-notifications"))) {
+                    while (expanded.read() != -1) { /* wait for SystemUI */ }
+                }
+                AccessibilityNodeInfo title = awaitNode("Откройте напоминание, чтобы взять или отложить перерыв.");
+                Rect noticeBounds = new Rect();
+                title.getBoundsInScreen(noticeBounds);
+                gesture(noticeBounds.centerX(), noticeBounds.centerX(), noticeBounds.centerY(), false, MotionEvent.ACTION_UP);
                 dismissed = instrumentation.waitForMonitorWithTimeout(monitor, 5000);
                 check(dismissed != null, "notification opens the reminder activity");
             } finally { instrumentation.removeMonitor(monitor); }

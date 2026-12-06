@@ -17,6 +17,17 @@ public final class DayTasksActivity extends JournalActivity {
         super.onCreate(saved);
         phaseId = getIntent().getLongExtra("phaseId", 0);
         page("Задачи на завтра");
+        if (phaseId == 0) {
+            background(() -> Journal.get(this).dao().detachedDrafts(), rows -> {
+                for (DayDraft row : rows) {
+                    String date = Instant.ofEpochMilli(row.detachedEnd).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+                    String preview = row.text.isEmpty() ? "Задачи на завтра" : row.text.split("\n", 2)[0];
+                    add(body, button(this, date + " · " + preview, false, () -> startActivity(
+                            new Intent(this, DayTasksActivity.class).putExtra("phaseId", row.id))), 6);
+                }
+            });
+            return;
+        }
         background(() -> Journal.get(this).dao().draft(phaseId), row -> {
             if (row == null) { message("Запись закрытия дня недоступна"); finish(); return; }
             handedOff = row.state != 0;

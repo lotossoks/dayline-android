@@ -157,12 +157,33 @@ public final class Breaks {
         });
     }
 
-    public static void take(Context context, long requestId, Consumer<Boolean> result) {
+    static void chooseBreak(Context context, long requestId, Consumer<Intent> picker, Consumer<Boolean> result) {
+        Context app = context.getApplicationContext();
+        SERIAL.execute(() -> {
+            Journal journal = Journal.get(app);
+            Evaluation e = refreshSafely(app);
+            if (e != null && e.available() && e.state().requestId() == requestId) {
+                for (Category category : journal.dao().categories()) {
+                    if (!Category.BREAK.equals(category.role)) continue;
+                    if (!category.type.equals(e.active().type()) && !journal.dao().subcategories(category.type).isEmpty()) {
+                        Intent intent = SubcategoryPicker.intent(app, category.type, e.active().id(), -1)
+                                .putExtra(EXTRA_REQUEST_ID, requestId);
+                        MAIN.post(() -> picker.accept(intent));
+                        return;
+                    }
+                    break;
+                }
+            }
+            take(app, requestId, null, result);
+        });
+    }
+
+    static void take(Context context, long requestId, Long subject, Consumer<Boolean> result) {
         Context app = context.getApplicationContext();
         SERIAL.execute(() -> {
             boolean wasChanged = false;
             try {
-                wasChanged = startBreak(app, Journal.get(app), requestId);
+                wasChanged = startBreak(app, Journal.get(app), requestId, subject);
             } catch (RuntimeException error) {
                 Log.e("DaylineBreaks", "Unable to start a break", error);
             }
@@ -172,13 +193,14 @@ public final class Breaks {
         });
     }
 
-    private static boolean startBreak(Context context, Journal journal, long requestId) {
+    private static boolean startBreak(Context context, Journal journal, long requestId, Long subject) {
         Evaluation evaluation = journal.runInTransaction(() -> evaluate(context, journal));
         if (!evaluation.available() || evaluation.state().requestId() != requestId) return false;
         for (Category category : journal.dao().categories()) {
             if (!Category.BREAK.equals(category.role)) continue;
             if (!category.type.equals(evaluation.active().type())) {
-                return Tracker.switchTo(context, category.type, evaluation.active().id(), evaluation.now());
+                return subject == null ? Tracker.switchTo(context, category.type, evaluation.active().id(), evaluation.now())
+                        : Tracker.selectSubject(context, category.type, subject, evaluation.active().id(), -1, evaluation.now());
             }
             // If the opted-in break is already running, acknowledge it without stopping its timer.
             return journal.runInTransaction(() -> {

@@ -109,7 +109,12 @@ public final class BreakActivity extends Activity {
         } else {
             showStatus("Все три отсрочки использованы.");
         }
-        Ui.add(card, Ui.button(this, TAKE, true, () -> submit(version, id, Breaks::take)), 20);
+        Ui.add(card, Ui.button(this, TAKE, true, () -> submit(version, id, (context, request, done) ->
+                Breaks.chooseBreak(context, request, picker -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    startActivity(picker);
+                    finish();
+                }, done))), 20);
         Ui.add(card, Ui.button(this, SKIP, false, () -> submit(version, id, Breaks::skipToday)), 8);
     }
 

@@ -24,7 +24,8 @@ public final class JournalChecks {
     private void manualAndSubjects(Context context) throws Exception {
         String name = "manual-subject-test.db";
         context.deleteDatabase(name);
-        try (Journal journal = Journal.open(context, name)) {
+        Journal journal = Journal.open(context, name);
+        try {
             JournalDao dao = journal.dao();
             long now = System.currentTimeMillis() - 60_000;
             var options = dao.subcategories("study");
@@ -63,7 +64,7 @@ public final class JournalChecks {
             JournalBackup.restore(journal,JournalBackup.read(context,new java.io.ByteArrayInputStream(file.toByteArray()),now+5000));
             check("Из черновика".equals(dao.draft(work).text) && dao.subcategory(math).archived
                     && "Матан".equals(dao.entry(first).subcategoryName), "subjects, detached task and history survive backup");
-        } finally { context.deleteDatabase(name); }
+        } finally { journal.close(); context.deleteDatabase(name); }
     }
 
     private void migration(Context context) {
