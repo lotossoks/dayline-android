@@ -14,6 +14,11 @@ android {
         versionCode 5
         versionName '2.0.0'
         testInstrumentationRunner 'app.dayline.DaylineInstrumentation'
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments += ['room.schemaLocation': file('schemas').path]
+            }
+        }
     }
     signingConfigs {
         release {
@@ -38,4 +43,6 @@ android {
 dependencies {
     implementation 'androidx.work:work-runtime:2.9.1'
     implementation 'com.google.android.gms:play-services-auth:21.3.0'
+    implementation 'androidx.room:room-runtime:2.6.1'
+    annotationProcessor 'androidx.room:room-compiler:2.6.1'
 }
