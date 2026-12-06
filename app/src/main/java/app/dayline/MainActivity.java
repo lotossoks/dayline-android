@@ -1,202 +1,510 @@
 package app.dayline;
 
 import android.Manifest;
-import android.app.*;
-import android.content.*;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.graphics.Typeface;
-import android.net.Uri;
-import android.os.*;
-import android.provider.Settings;
-import android.text.*;
-import android.view.*;
-import android.widget.*;
-import app.dayline.core.*;
-import app.dayline.core.Model.*;
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.time.*;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.Space;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
+import app.dayline.core.TimeMath;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
 import static app.dayline.Ui.*;
 
 public final class MainActivity extends Activity {
-    Store store;Snapshot data;final ZoneId zone=ZoneId.systemDefault();
-    long groupId=1,analysisGroup=0;int mode=0;boolean weekly=true,archived=false,zoom=false;
-    LocalDate selectedDate=LocalDate.now();String query="";int historyLimit=30;
-    final Set<Long> selectedTasks=new LinkedHashSet<>();
-    boolean selectionActive=false,averageMode=false,averageKde=false;int averageWeekday=0;
-    TextView selectionSummary;
-    private LinearLayout root,body,taskList;private ScrollView scroll;
-    private final List<Runnable> live=new ArrayList<>(),taskLive=new ArrayList<>();
-    private final Handler handler=new Handler(Looper.getMainLooper());private TimelineView timeline;
-    private LocalDate renderedToday;private boolean resumed;
-    private Set<Long> exportTasks;
-    private long exportGroup;private LocalDate exportWeek=TimeMath.monday(LocalDate.now());
-    private final java.util.concurrent.ExecutorService files=Executors.newSingleThreadExecutor();
-    private final Runnable ticker=new Runnable(){@Override public void run(){if(!resumed)return;if(!LocalDate.now().equals(renderedToday)){if(selectedDate.equals(renderedToday))selectedDate=LocalDate.now();render(false);}else{for(Runnable r:live)r.run();for(Runnable r:taskLive)r.run();if(timeline!=null)timeline.invalidate();}handler.postDelayed(this,1000);}};
-    private final BroadcastReceiver receiver=new BroadcastReceiver(){@Override public void onReceive(Context c,Intent i){changed(false);}};
+    private static final String TAG = "DaylineJournal";
+    private static final int PAGE_SIZE = 30;
+    private static final Locale RU = Locale.forLanguageTag("ru");
+    private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm", RU);
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm", RU);
+    // Keep an accepted edit or tap ordered ahead of the replacement Activity's first read.
+    private static final ExecutorService JOURNAL_WORK = Executors.newSingleThreadExecutor();
 
-    @Override public void onCreate(Bundle saved){
-        super.onCreate(saved);getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(Build.VERSION.SDK_INT>=27?BG:GREEN);store=Store.get(this);groupId=getPreferences(0).getLong("group",1);
-        averageKde=getPreferences(0).getBoolean("averageKde",false);
-        selectionActive=getPreferences(0).getBoolean("selectionActive",false);
-        for(String id:getPreferences(0).getStringSet("selectedTasks",Collections.emptySet()))try{selectedTasks.add(Long.parseLong(id));}catch(NumberFormatException ignored){}
-        if(saved!=null){if(saved.containsKey("exportTasks")){exportTasks=new LinkedHashSet<>();for(long id:saved.getLongArray("exportTasks"))exportTasks.add(id);}averageMode=saved.getBoolean("averageMode",false);averageWeekday=saved.getInt("averageWeekday",0);groupId=saved.getLong("group",1);analysisGroup=saved.getLong("analysisGroup",0);mode=saved.getInt("mode",0);weekly=saved.getBoolean("weekly",true);selectedDate=LocalDate.parse(saved.getString("date",LocalDate.now().toString()));query=saved.getString("query","");archived=saved.getBoolean("archived",false);exportGroup=saved.getLong("exportGroup",0);exportWeek=LocalDate.parse(saved.getString("exportWeek",LocalDate.now().toString()));}
-        if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,new IntentFilter(TimerService.CHANGED),Context.RECEIVER_NOT_EXPORTED);else registerLegacyUpdates();
-        if(saved==null)readWidgetIntent();render(false);
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Map<String, Category> categoriesByType = new HashMap<>();
+    private final List<TextView> activityButtons = new ArrayList<>();
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            if (!resumed) return;
+            updateElapsed();
+            main.postDelayed(this, 1000);
+        }
+    };
+    private final BroadcastReceiver receiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (resumed && !switching) refresh();
+        }
+    };
+
+    private ListView journal;
+    private LinearLayout header;
+    private TextView more;
+    private TextView elapsed;
+    private HistoryAdapter history;
+    private Entry active;
+    private DayDraft pendingDraft;
+    private boolean resumed;
+    private boolean switching;
+    private boolean visibleState;
+    private boolean notificationPromptPending;
+    private int requestedLimit = PAGE_SIZE;
+    private int scrollPosition;
+    private int scrollTop;
+    private int refreshVersion;
+    private AlertDialog commentDialog;
+    private EditText commentInput;
+    private long commentId;
+    private String commentActivity;
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        if (saved != null) {
+            requestedLimit = saved.getInt("historyLimit", PAGE_SIZE);
+            scrollPosition = saved.getInt("scrollPosition");
+            scrollTop = saved.getInt("scrollTop");
+            notificationPromptPending = saved.getBoolean("notificationPromptPending");
+        }
+
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 27 ? BG : GREEN);
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | (Build.VERSION.SDK_INT >= 27 ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
+        makeLayout();
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, new IntentFilter(Tracker.CHANGED), Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerLegacyUpdates();
+        }
+        if (saved != null && saved.containsKey("commentId")) {
+            showComment(saved.getLong("commentId"), saved.getString("commentActivity"),
+                    saved.getString("commentText"), saved.getInt("commentSelectionStart"),
+                    saved.getInt("commentSelectionEnd"));
+        }
     }
-    private void readWidgetIntent(){if(getIntent().hasExtra("widgetGroup")){long target=getIntent().getLongExtra("widgetGroup",0);if(target>0)groupId=target;mode=0;query="";archived=false;getIntent().removeExtra("widgetGroup");}}
-    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);readWidgetIntent();render(false);}
+
+    @SuppressWarnings("deprecation")
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
-    private void registerLegacyUpdates(){
-        // Called only below API 33; a signature permission protects this legacy receiver.
-        registerReceiver(receiver,new IntentFilter(TimerService.CHANGED),"app.dayline.INTERNAL",null);
+    private void registerLegacyUpdates() {
+        registerReceiver(receiver, new IntentFilter(Tracker.CHANGED), "app.dayline.INTERNAL", null);
     }
-    @Override protected void onResume(){super.onResume();resumed=true;render(true);syncService();handler.removeCallbacks(ticker);handler.post(ticker);}
-    @Override protected void onPause(){resumed=false;handler.removeCallbacks(ticker);super.onPause();}
-    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);unregisterReceiver(receiver);files.shutdown();super.onDestroy();}
-    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);if(exportTasks!=null){long[] ids=new long[exportTasks.size()];int at=0;for(long id:exportTasks)ids[at++]=id;out.putLongArray("exportTasks",ids);}out.putBoolean("averageMode",averageMode);out.putInt("averageWeekday",averageWeekday);out.putLong("group",groupId);out.putLong("analysisGroup",analysisGroup);out.putInt("mode",mode);out.putBoolean("weekly",weekly);out.putString("date",selectedDate.toString());out.putString("query",query);out.putBoolean("archived",archived);out.putLong("exportGroup",exportGroup);out.putString("exportWeek",exportWeek.toString());}
-    void changed(boolean preserve){render(preserve);syncService();}
-    void syncService(){try{TimerService.sync(this);}catch(RuntimeException e){toast("Записи сохранены. Уведомление недоступно — проверьте настройки приложения.");}}
-    void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
-    void safe(Runnable action){try{action.run();}catch(IllegalArgumentException|android.database.SQLException e){new AlertDialog.Builder(this).setTitle("Проверьте запись").setMessage(e.getMessage()).setPositiveButton("Понятно",null).show();}}
-    private void notificationPermission(){if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED&&!getPreferences(0).getBoolean("askedNotifications",false)){getPreferences(0).edit().putBoolean("askedNotifications",true).apply();requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},30);}}
-    void toggle(Task t){safe(()->{notificationPermission();store.toggle(t.id,System.currentTimeMillis());changed(true);});}
-    void render(boolean preserveScroll){
-        int oldY=preserveScroll&&scroll!=null?scroll.getScrollY():0;
-        data=store.snapshot();if(data.group(groupId)==null&&!data.groups.isEmpty())groupId=data.groups.get(0).id;if(analysisGroup!=0&&data.group(analysisGroup)==null)analysisGroup=0;
-        renderedToday=LocalDate.now();live.clear();taskLive.clear();timeline=null;selectionSummary=null;selectedTasks.removeIf(id->data.task(id)==null);
-        root=column(this);root.setBackgroundColor(BG);
-        if(Build.VERSION.SDK_INT>=30){getWindow().setDecorFitsSystemWindows(false);root.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets system=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime());v.setPadding(system.left,system.top,system.right,system.bottom);return insets;});}
-        LinearLayout brand=row(this);pad(brand,22,12);
-        LinearLayout title=column(this);add(title,text(this,"Dayline",28,INK,true),0);add(title,label(this,mode==0?"Ваш день, занятие за занятием":"Понятная картина вашего времени"),4);weight(brand,title);
-        TextView options=button(this,"•••",false,this::settings);options.setContentDescription("Настройки и экспорт");brand.addView(options,new LinearLayout.LayoutParams(dp(this,48),dp(this,48)));root.addView(brand);
-        if(mode==1&&selectionActive)addSelectionBar();
-        scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);scroll.setVerticalScrollBarEnabled(false);
-        body=column(this);pad(body,20,8);scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        if(mode==0)tracking();else analysis();
-        LinearLayout nav=row(this);pad(nav,20,12);nav.setBackgroundColor(BG);
-        TextView track=button(this,"◷  Трекинг",mode==0,()->{mode=0;render(false);});weight(nav,track);
-        Space space=new Space(this);nav.addView(space,new LinearLayout.LayoutParams(dp(this,10),1));weight(nav,button(this,"▤  Анализ",mode==1,()->{mode=1;selectedDate=LocalDate.now();render(false);}));root.addView(nav);
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        refresh();
+        main.post(ticker);
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        main.removeCallbacks(ticker);
+        super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        rememberScroll();
+        out.putInt("historyLimit", requestedLimit);
+        out.putInt("scrollPosition", scrollPosition);
+        out.putInt("scrollTop", scrollTop);
+        out.putBoolean("notificationPromptPending", notificationPromptPending);
+        if (commentDialog != null) {
+            out.putLong("commentId", commentId);
+            out.putString("commentActivity", commentActivity);
+            out.putString("commentText", commentInput.getText().toString());
+            out.putInt("commentSelectionStart", commentInput.getSelectionStart());
+            out.putInt("commentSelectionEnd", commentInput.getSelectionEnd());
+        }
+    }
+
+    @Override protected void onDestroy() {
+        unregisterReceiver(receiver);
+        main.removeCallbacksAndMessages(null);
+        if (commentDialog != null) {
+            commentDialog.setOnDismissListener(null);
+            commentDialog.dismiss();
+        }
+        super.onDestroy();
+    }
+
+    private void makeLayout() {
+        LinearLayout root = column(this);
+        root.setBackgroundColor(BG);
+
+        LinearLayout brand = row(this);
+        pad(brand, 20, 12);
+        weight(brand, text(this, "Dayline", 28, INK, true));
+        brand.addView(button(this, "Настройки", false,
+                () -> startActivity(new Intent(this, SettingsActivity.class))));
+        add(root, brand, 0);
+
+        journal = new ListView(this);
+        journal.setDivider(null);
+        journal.setItemsCanFocus(true);
+        journal.setClipToPadding(false);
+        journal.setPadding(dp(this, 20), 0, dp(this, 20), dp(this, 12));
+        header = column(this);
+        add(header, label(this, "Загрузка журнала…"), 8);
+        journal.addHeaderView(header, null, false);
+        LinearLayout footer = column(this);
+        more = button(this, "Более ранние записи", false, () -> {
+            requestedLimit += PAGE_SIZE;
+            more.setEnabled(false);
+            refresh();
+        });
+        more.setVisibility(View.GONE);
+        add(footer, more, 4);
+        journal.addFooterView(footer, null, false);
+        history = new HistoryAdapter();
+        journal.setAdapter(history);
+        root.addView(journal, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
-        if(Build.VERSION.SDK_INT>=30){WindowInsetsController bars=getWindow().getInsetsController();if(bars!=null)bars.setSystemBarsAppearance(WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);}
-        root.requestApplyInsets();scroll.post(()->scroll.scrollTo(0,oldY));for(Runnable r:live)r.run();for(Runnable r:taskLive)r.run();
     }
-    void tabs(LinearLayout parent,boolean forAnalysis){
-        HorizontalScrollView sc=new HorizontalScrollView(this);sc.setHorizontalScrollBarEnabled(false);LinearLayout tabs=row(this);
-        if(forAnalysis)tab(tabs,"Все",analysisGroup==0,()->{analysisGroup=0;render(false);});
-        for(Group g:data.groups){boolean active=forAnalysis?analysisGroup==g.id:groupId==g.id;String n=g.name+(data.runningCount(g.id)>0?" •":"");TextView groupTab=tab(tabs,n,active,()->{if(forAnalysis)analysisGroup=g.id;else{groupId=g.id;archived=false;getPreferences(0).edit().putLong("group",groupId).apply();}render(false);});groupTab.setOnLongClickListener(v->{new Editors(this).group(g);return true;});}
-        tab(tabs,"＋",false,()->new Editors(this).group(null));sc.addView(tabs);add(parent,sc,4);
+
+    private void refresh() {
+        int version = ++refreshVersion;
+        int limit = requestedLimit;
+        Context context = getApplicationContext();
+        JOURNAL_WORK.execute(() -> {
+            try {
+                var dao = Journal.get(context).dao();
+                List<Category> categories = dao.categories();
+                Entry current = dao.active();
+                // One extra row detects another page; a possible open entry is shown in its own card.
+                List<Entry> entries = new ArrayList<>(dao.recent(limit + 2));
+                entries.removeIf(entry -> entry.endTs == null);
+                DayDraft draft = dao.pendingDraft();
+                main.post(() -> {
+                    if (!resumed || isFinishing() || version != refreshVersion) return;
+                    render(categories, current, entries, draft, limit);
+                    offerDraftOrPermission();
+                });
+            } catch (RuntimeException error) {
+                Log.e(TAG, "Reading journal", error);
+                main.post(() -> {
+                    if (!resumed || isFinishing() || version != refreshVersion) return;
+                    more.setEnabled(true);
+                    for (TextView control : activityButtons) control.setEnabled(!switching);
+                    if (visibleState) {
+                        toast("Не удалось обновить журнал");
+                    } else {
+                        header.removeAllViews();
+                        add(header, button(this, "Повторить загрузку журнала", false, this::refresh), 8);
+                    }
+                });
+            }
+        });
     }
-    private TextView tab(LinearLayout row,String s,boolean selected,Runnable action){TextView v=chip(this,s,selected,action);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.rightMargin=dp(this,7);row.addView(v,p);return v;}
-    private void tracking(){
-        tabs(body,false);Group group=data.group(groupId);
-        LinearLayout summary=column(this);pad(summary,20,18);summary.setBackground(bg(group.color,0,22,this));
-        LinearLayout head=row(this);TextView title=text(this,group.name+"  ✎",21,WHITE,true);title.setOnClickListener(v->new Editors(this).group(group));title.setContentDescription("Изменить группу "+group.name);weight(head,title);
-        TextView stop=button(this,"■ Стоп группы",false,()->safe(()->{store.stopGroup(groupId,System.currentTimeMillis());changed(true);}));stop.setTextSize(13);stop.setMinHeight(dp(this,44));stop.setTextColor(WHITE);stop.setBackground(bg(0x28ffffff,0,12,this));stop.setEnabled(data.runningCount(groupId)>0);stop.setAlpha(stop.isEnabled()?1f:.45f);head.addView(stop);add(summary,head,0);
-        LinearLayout values=row(this);LinearLayout today=column(this),week=column(this);TextView dayValue=text(this,"",24,WHITE,true),weekValue=text(this,"",24,WHITE,true);
-        add(today,text(this,"СЕГОДНЯ",11,0xcfffffff,true),0);add(today,dayValue,8);add(week,text(this,"ЭТА НЕДЕЛЯ",11,0xcfffffff,true),0);add(week,weekValue,8);weight(values,today);weight(values,week);add(summary,values,22);
-        TextView state=text(this,"",12,0xe0ffffff,false);add(summary,state,18);
-        live.add(()->{long now=System.currentTimeMillis();List<Session> all=data.forGroup(groupId);LocalDate d=TimeMath.day(now,zone);dayValue.setText(TimeMath.shortTime(TimeMath.sum(all,TimeMath.start(d,zone),TimeMath.start(d.plusDays(1),zone),now)));weekValue.setText(TimeMath.shortTime(TimeMath.sum(all,TimeMath.start(TimeMath.monday(d),zone),TimeMath.start(TimeMath.monday(d).plusDays(7),zone),now)));int n=data.runningCount(groupId);state.setText(n>0?"●  Сейчас идёт занятий: "+n:"Все таймеры этой группы остановлены");});
-        add(body,summary,16);
-        EditText search=input(this,"Поиск задач во всех группах",query,false);search.setContentDescription("Поиск задач");search.setCompoundDrawablePadding(dp(this,8));add(body,search,18);
-        search.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){query=s.toString();fillTasks();}public void afterTextChanged(Editable e){}});
-        LinearLayout actions=row(this);weight(actions,text(this,"Задачи",20,INK,true));actions.addView(button(this,"＋ Задача",false,()->new Editors(this).task(null,groupId)));add(body,actions,18);
-        long closed=data.tasks.stream().filter(t->t.groupId==groupId&&t.archived).count();
-        TextView archive=button(this,archived?"← Открытые задачи":"Завершённые · "+closed,false,()->{archived=!archived;render(false);});archive.setBackgroundColor(android.graphics.Color.TRANSPARENT);archive.setTextSize(13);archive.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);add(body,archive,2);
-        taskList=column(this);add(body,taskList,4);fillTasks();gap(body,10);
-        if(data.runningCount(0)>0){TextView running=label(this,"● Сейчас работают таймеры: "+data.runningCount(0)+" · во всех группах");running.setTextColor(GREEN);add(body,running,12);}
-    }
-    private void fillTasks(){
-        if(taskList==null)return;taskList.removeAllViews();taskLive.clear();List<Task> list=new ArrayList<>();String q=query.trim().toLowerCase(TimeMath.RU);
-        for(Task t:data.tasks)if(t.archived==archived&&(q.isEmpty()?t.groupId==groupId:t.name.toLowerCase(TimeMath.RU).contains(q)))list.add(t);
-        list.sort((a,b)->{boolean ar=data.running(a.id)!=null,br=data.running(b.id)!=null;if(ar!=br)return ar?-1:1;return Long.compare(a.id,b.id);});
-        if(list.isEmpty()){
-            LinearLayout empty=card(this);add(empty,text(this,q.isEmpty()?(archived?"Пока нет завершённых задач":"С чего начнём?"):"Ничего не найдено",20,INK,true),0);
-            add(empty,label(this,q.isEmpty()?(archived?"Закрытые задачи сохранят свои записи и отчёты.":"Добавьте занятие и нажмите ▶. Можно запустить несколько таймеров."):"Попробуйте другое название или проверьте завершённые задачи."),10);
-            if(q.isEmpty()&&!archived)add(empty,button(this,"＋ Добавить задачу",true,()->new Editors(this).task(null,groupId)),18);add(taskList,empty,4);return;
+
+    private void render(List<Category> categories, Entry current, List<Entry> entries,
+            DayDraft draft, int limit) {
+        rememberScroll();
+        categoriesByType.clear();
+        for (Category category : categories) categoriesByType.put(category.type, category);
+        active = current;
+        pendingDraft = draft;
+
+        header.removeAllViews();
+        activityButtons.clear();
+        add(header, activeCard(), 4);
+        add(header, activityGrid(categories), 14);
+        if (draft != null) {
+            add(header, button(this, "Незакрытые задачи на завтра", false, () -> openDraft(draft.id)), 12);
         }
-        for(Task t:list){
-            Session active=data.running(t.id);Group g=data.group(t.groupId);LinearLayout card=card(this);if(active!=null)card.setBackground(bg(0xffeef5e9,0xffbdd2b9,20,this));
-            LinearLayout top=row(this);LinearLayout names=column(this);TextView name=text(this,t.name,18,INK,true);name.setMaxLines(3);add(names,name,0);
-            if(!q.isEmpty())add(names,pill(this,g.name,g.color),7);
-            name.setOnClickListener(v->new Editors(this).history(t));name.setContentDescription("История задачи "+t.name);weight(top,names);
-            TextView more=button(this,"⋮",false,()->taskMenu(t));more.setBackgroundColor(android.graphics.Color.TRANSPARENT);more.setContentDescription("Действия с задачей "+t.name);top.addView(more,new LinearLayout.LayoutParams(dp(this,40),dp(this,52)));
-            TextView play=button(this,t.archived?"↶":active==null?"▶":"■",active!=null,()->{if(t.archived)safe(()->{store.archive(t.id,false,System.currentTimeMillis());changed(true);});else toggle(t);});
-            play.setTextSize(22);play.setContentDescription(t.archived?"Вернуть задачу "+t.name:active==null?"Запустить "+t.name:"Остановить "+t.name);top.addView(play,new LinearLayout.LayoutParams(dp(this,56),dp(this,56)));add(card,top,0);
-            if(!t.note.isEmpty()){TextView description=label(this,"Описание ▾");description.setMinHeight(dp(this,36));description.setGravity(Gravity.CENTER_VERTICAL);TextView note=text(this,t.note,14,MUTED,false);note.setVisibility(View.GONE);description.setOnClickListener(v->{boolean open=note.getVisibility()==View.VISIBLE;note.setVisibility(open?View.GONE:View.VISIBLE);description.setText(open?"Описание ▾":"Описание ▴");});add(card,description,4);add(card,note,0);}
-            TextView counts=text(this,"",13,MUTED,false);add(card,counts,14);TextView current=text(this,"",21,GREEN,true);current.setTypeface(Typeface.create("monospace",Typeface.NORMAL));if(active!=null)add(card,current,10);
-            taskLive.add(()->{long now=System.currentTimeMillis();LocalDate day=TimeMath.day(now,zone);long a=TimeMath.start(day,zone),b=TimeMath.start(day.plusDays(1),zone),w=TimeMath.start(TimeMath.monday(day),zone),e=TimeMath.start(TimeMath.monday(day).plusDays(7),zone);List<Session> sessions=data.forTask(t.id);counts.setText("Сегодня  "+TimeMath.shortTime(TimeMath.sum(sessions,a,b,now))+"   ·   Неделя  "+TimeMath.shortTime(TimeMath.sum(sessions,w,e,now)));if(active!=null)current.setText("● "+TimeMath.clock(now-active.start));});
-            add(taskList,card,10);
+        add(header, button(this, "Темы для психолога", false,
+                () -> startActivity(new Intent(this, TopicActivity.class))), 8);
+        add(header, text(this, "Лента событий", 21, INK, true), 22);
+        if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
+        gap(header, 12);
+        updateElapsed();
+
+        more.setVisibility(entries.size() > limit ? View.VISIBLE : View.GONE);
+        more.setEnabled(true);
+        history.entries = entries.subList(0, Math.min(entries.size(), limit));
+        history.notifyDataSetChanged();
+        journal.setSelectionFromTop(scrollPosition, scrollTop);
+        visibleState = true;
+    }
+
+    private void rememberScroll() {
+        if (!visibleState || journal.getChildCount() == 0) return;
+        scrollPosition = journal.getFirstVisiblePosition();
+        scrollTop = journal.getChildAt(0).getTop() - journal.getPaddingTop();
+    }
+
+    private View activeCard() {
+        LinearLayout box = card(this);
+        elapsed = null;
+        if (active == null) {
+            add(box, text(this, "Таймер остановлен", 18, INK, true), 0);
+            return box;
         }
-        for(Runnable r:taskLive)r.run();
+        Entry current = active;
+        box.setBackground(bg(MINT, LINE, 20, this));
+        add(box, label(this, "●  Сейчас идёт"), 0);
+        add(box, text(this, activityName(current.type), 22, INK, true), 7);
+        elapsed = text(this, "", 26, GREEN, true);
+        add(box, elapsed, 6);
+        if (hasComment(current)) add(box, text(this, current.comment, 15, INK, false), 10);
+        add(box, button(this, hasComment(current) ? "Изменить комментарий" : "Добавить комментарий",
+                false, () -> editComment(current)), 10);
+        return box;
     }
-    private void taskMenu(Task task){
-        String[] items={"История и правки","Изменить задачу","Добавить время вручную",task.archived?"Вернуть в открытые":"Завершить задачу"};
-        new AlertDialog.Builder(this).setTitle(task.name).setItems(items,(d,which)->{Editors ed=new Editors(this);if(which==0)ed.history(task);if(which==1)ed.task(task,task.groupId);if(which==2)ed.session(null,task.id);if(which==3)safe(()->{store.archive(task.id,!task.archived,System.currentTimeMillis());changed(true);toast(task.archived?"Задача снова открыта":"Задача завершена. История сохранена.");});}).show();
-    }
-    private void analysis(){new AnalysisScreen(this,body,live).render();}
-    void setTimeline(TimelineView view){timeline=view;}
-    Set<Long> selectionFilter(){return selectionActive?new LinkedHashSet<>(selectedTasks):null;}
-    void saveSelection(){Set<String> ids=new HashSet<>();for(long id:selectedTasks)ids.add(Long.toString(id));getPreferences(0).edit().putBoolean("selectionActive",selectionActive).putStringSet("selectedTasks",ids).apply();}
-    void toggleSelection(long taskId){selectionActive=true;if(!selectedTasks.add(taskId))selectedTasks.remove(taskId);saveSelection();render(true);}
-    void clearSelection(){selectedTasks.clear();selectionActive=false;saveSelection();render(true);}
-    private void addSelectionBar(){
-        LinearLayout box=column(this);pad(box,20,8);box.setBackgroundColor(MINT);LinearLayout line=row(this);
-        TextView title=text(this,"Выбрано задач: "+selectedTasks.size(),15,GREEN,true);weight(line,title);
-        TextView edit=button(this,"Изменить",false,()->new AnalysisScreen(this,body,live).chooseTasks());edit.setTextSize(13);line.addView(edit);
-        TextView close=button(this,"×",false,this::clearSelection);close.setContentDescription("Закрыть выбор задач");line.addView(close,new LinearLayout.LayoutParams(dp(this,48),dp(this,48)));add(box,line,0);
-        selectionSummary=text(this,"",13,INK,true);selectionSummary.setContentDescription("Итоги выбранных задач");add(box,selectionSummary,3);root.addView(box);
-    }
-    void addMenu(){new AlertDialog.Builder(this).setTitle("Добавить").setItems(new String[]{"Задачу","Группу","Время вручную"},(d,w)->{Editors e=new Editors(this);if(w==0)e.task(null,analysisGroup==0?groupId:analysisGroup);if(w==1)e.group(null);if(w==2)e.session(null,0);}).show();}
-    private void settings(){new AlertDialog.Builder(this).setTitle("Dayline").setItems(new String[]{"Экспорт недели в Excel","Сохранить резервную копию","Восстановить из копии","Настройки уведомлений","Как работает учёт","Виджет на рабочий стол"},(d,w)->{
-        if(w==0)exportDialog();if(w==1)createDocument("application/json","dayline-backup-"+LocalDate.now()+".json",101);
-        if(w==2){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,102);}
-        if(w==3)startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()));
-        if(w==5)addWidget();
-        if(w==4)new AlertDialog.Builder(this).setTitle("Всё под вашим контролем").setMessage("▶ запускает таймер, ■ останавливает. Можно заниматься несколькими задачами одновременно.\n\n«Стоп группы» останавливает только текущую группу. Сон также запускается вручную.\n\nДень начинается в 00:00, неделя — в понедельник. История хранится на телефоне. Таймеры продолжают считать по сохранённому времени, даже если приложение закрыто. После перезагрузки работающие таймеры тоже продолжаются.\n\nДля правки нажмите на отрезок ленты или запись в истории. Перенесённое время попадёт в выбранную задачу, остальные пересекающиеся занятия не изменятся.\n\nНа vivo разрешите уведомления и фоновую работу Dayline в настройках батареи, чтобы управление таймерами было доступно в шторке.\n\nExcel — готовый снимок выбранной недели. Для сохранения всей истории используйте резервную копию. В копии работающие сеансы завершаются на момент сохранения; текущие таймеры телефона продолжаются.\n\nDayline 1.3.0 · без рекламы и доступа к интернету").setPositiveButton("Понятно",null).show();
-    }).show();}
-    void addWidget(){
-        android.appwidget.AppWidgetManager manager=android.appwidget.AppWidgetManager.getInstance(this);
-        if(manager.isRequestPinAppWidgetSupported()&&manager.requestPinAppWidget(new ComponentName(this,TimerWidget.class),null,null))return;
-        new AlertDialog.Builder(this).setTitle("Добавить виджет Dayline").setMessage("Зажмите свободное место на рабочем столе → Виджеты → Dayline · таймеры. Перетащите виджет на экран.\n\nКнопка ⚙ в виджете выбирает группу, а ▶ и ■ управляют задачами.").setPositiveButton("Понятно",null).show();
-    }
-    void exportDialog(){
-        LinearLayout form=column(this);pad(form,20,8);LocalDate week=TimeMath.monday(mode==0?LocalDate.now():selectedDate);
-        add(form,text(this,"Неделя с "+week.format(DateTimeFormatter.ofPattern("d MMMM",TimeMath.RU)),17,INK,true),0);
-        add(form,label(this,"Что включить в подробный отчёт"),16);Spinner scope=new Spinner(this);List<String> labels=new ArrayList<>();labels.add("Все группы");for(Group g:data.groups)labels.add(g.name);scope.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels));add(form,scope,6);
-        if(mode==1&&analysisGroup!=0)for(int i=0;i<data.groups.size();i++)if(data.groups.get(i).id==analysisGroup)scope.setSelection(i+1);
-        CheckBox selectedOnly=new CheckBox(this);selectedOnly.setText("Только выбранные задачи: "+selectedTasks.size());selectedOnly.setTextColor(INK);selectedOnly.setChecked(mode==1&&selectionActive);
-        if(mode==1&&selectionActive){add(form,selectedOnly,12);scope.setEnabled(false);selectedOnly.setOnCheckedChangeListener((b,checked)->scope.setEnabled(!checked));}
-        add(form,label(this,"При выборе группы или задач остальные занятия в ленте будут объединены в «Другое». Их названия и описания в файл не попадут."),16);
-        new AlertDialog.Builder(this).setTitle("Готовый отчёт Excel").setView(form).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",(d,w)->{exportWeek=week;exportTasks=selectedOnly.isChecked()?new LinkedHashSet<>(selectedTasks):null;exportGroup=scope.getSelectedItemPosition()==0?0:data.groups.get(scope.getSelectedItemPosition()-1).id;createDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","dayline-"+week+(exportGroup==0?"":"-group")+".xlsx",100);}).show();
-    }
-    private void createDocument(String mime,String name,int code){Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,code);}
-    @Override protected void onActivityResult(int request,int result,Intent intent){super.onActivityResult(request,result,intent);if(result!=RESULT_OK||intent==null||intent.getData()==null)return;Uri uri=intent.getData();
-        if(request==102){
-            files.execute(()->{try(InputStream input=getContentResolver().openInputStream(uri)){
-                if(input==null)throw new IOException("Не удалось открыть файл");ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while((n=input.read(b))!=-1){if(out.size()+n>25_000_000)throw new IOException("Файл слишком большой");out.write(b,0,n);}String json=out.toString(StandardCharsets.UTF_8.name());
-                runOnUiThread(()->{if(isFinishing()||isDestroyed())return;new AlertDialog.Builder(this).setTitle("Заменить историю?").setMessage("Задачи и записи на телефоне будут заменены содержимым копии. Сохраните текущую копию, если она нужна.").setNegativeButton("Отмена",null).setPositiveButton("Восстановить",(d,w)->files.execute(()->{try{store.restore(json,System.currentTimeMillis());runOnUiThread(()->{if(!isDestroyed()){changed(false);toast("История восстановлена");}});}catch(Exception e){fileError(e);}})).show();});
-            }catch(Exception e){fileError(e);}});return;
+
+    private View activityGrid(List<Category> categories) {
+        LinearLayout grid = column(this);
+        LinearLayout pair = null;
+        for (int i = 0; i < categories.size(); i++) {
+            if (i % 2 == 0) {
+                pair = row(this);
+                add(grid, pair, i == 0 ? 0 : 8);
+            } else {
+                pair.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 8), 1));
+            }
+            Category category = categories.get(i);
+            boolean running = active != null && active.type.equals(category.type);
+            TextView control = button(this, (running ? "■" : "▶") + "  " + category.name,
+                    running, () -> switchActivity(category.type));
+            control.setMinHeight(dp(this, 72));
+            control.setContentDescription((running ? "Остановить " : "Запустить ") + category.name);
+            control.setEnabled(!switching);
+            activityButtons.add(control);
+            pair.addView(control, new LinearLayout.LayoutParams(0, -2, 1));
         }
-        if(request==100||request==101){
-            long now=System.currentTimeMillis();Snapshot captured=store.snapshot();LocalDate week=exportWeek;long group=exportGroup;Set<Long> tasks=exportTasks==null?null:new LinkedHashSet<>(exportTasks);toast("Сохраняю файл…");
-            files.execute(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
-                if(out==null)throw new IOException("Не удалось открыть место сохранения");if(request==100)ExcelReport.write(out,captured,week,zone,group,now,tasks);else out.write(store.backup(now).getBytes(StandardCharsets.UTF_8));
-                runOnUiThread(()->{if(isFinishing()||isDestroyed())return;new AlertDialog.Builder(this).setTitle("Файл сохранён").setMessage(request==100?"Готовые сводки, подробные записи и лента недели находятся в Excel-файле.":"Резервная копия содержит группы, задачи и всю историю.").setNegativeButton("Готово",null).setPositiveButton("Открыть",(d,w)->{try{startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri,request==100?"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":"application/json").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));}catch(ActivityNotFoundException e){toast("Файл сохранён. Его можно открыть через приложение «Файлы».");}}).show();});
-            }catch(Exception e){fileError(e);}});
+        if (pair != null && categories.size() % 2 != 0) {
+            pair.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 8), 1));
+            pair.addView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1));
+        }
+        return grid;
+    }
+
+    private void switchActivity(String type) {
+        if (switching) return;
+        switching = true;
+        ++refreshVersion;
+        long expectedId = active == null ? 0 : active.id;
+        long now = System.currentTimeMillis();
+        for (TextView control : activityButtons) control.setEnabled(false);
+        Context context = getApplicationContext();
+        JOURNAL_WORK.execute(() -> {
+            boolean changed;
+            try {
+                changed = Tracker.switchTo(context, type, expectedId, now);
+            } catch (RuntimeException error) {
+                Log.e(TAG, "Switching activity", error);
+                main.post(() -> finishSwitch("Не удалось переключить занятие", false));
+                return;
+            }
+            main.post(() -> finishSwitch(changed ? null : "Таймер уже изменился", changed));
+        });
+    }
+
+    private void finishSwitch(String message, boolean changed) {
+        if (isDestroyed() || isFinishing()) return;
+        switching = false;
+        notificationPromptPending |= changed;
+        if (resumed) {
+            if (message != null) toast(message);
+            refresh();
         }
     }
-    private void fileError(Exception e){runOnUiThread(()->{if(!isDestroyed())new AlertDialog.Builder(this).setTitle("Не удалось обработать файл").setMessage(e.getMessage()==null?"Попробуйте другое место сохранения или проверьте файл.":e.getMessage()).setPositiveButton("Понятно",null).show();});}
-    private float swipeX,swipeY;
-    @Override public boolean dispatchTouchEvent(MotionEvent event){
-        if(event.getAction()==MotionEvent.ACTION_DOWN){swipeX=event.getX();swipeY=event.getY();}
-        if(event.getAction()==MotionEvent.ACTION_UP&&mode==0&&query.isEmpty()&&swipeY>dp(this,240)&&Math.abs(event.getX()-swipeX)>dp(this,85)&&Math.abs(event.getY()-swipeY)<dp(this,50)){
-            int index=0;for(int i=0;i<data.groups.size();i++)if(data.groups.get(i).id==groupId)index=i;int next=index+(event.getX()<swipeX?1:-1);
-            if(next>=0&&next<data.groups.size()){MotionEvent cancel=MotionEvent.obtain(event);cancel.setAction(MotionEvent.ACTION_CANCEL);super.dispatchTouchEvent(cancel);cancel.recycle();groupId=data.groups.get(next).id;getPreferences(0).edit().putLong("group",groupId).apply();archived=false;render(false);return true;}
+
+    private void updateElapsed() {
+        if (elapsed == null || active == null) return;
+        elapsed.setText(TimeMath.clock(System.currentTimeMillis() - active.startTs));
+    }
+
+    private String activityName(String type) {
+        Category category = categoriesByType.get(type);
+        return category == null ? type : category.name;
+    }
+
+    private static boolean hasComment(Entry entry) {
+        return entry.comment != null && !entry.comment.isEmpty();
+    }
+
+    private void editComment(Entry entry) {
+        String note = hasComment(entry) ? entry.comment : "";
+        showComment(entry.id, activityName(entry.type), note, note.length(), note.length());
+    }
+
+    private void showComment(long id, String activity, String note, int selectionStart, int selectionEnd) {
+        LinearLayout form = column(this);
+        pad(form, 20, 12);
+        EditText input = input(this, "Комментарий", note, true);
+        input.setMaxLines(8);
+        int start = Math.max(0, Math.min(input.length(), selectionStart));
+        int end = Math.max(0, Math.min(input.length(), selectionEnd));
+        input.setSelection(start, end);
+        add(form, input, 0);
+        commentId = id;
+        commentActivity = activity;
+        commentInput = input;
+        commentDialog = new AlertDialog.Builder(this)
+                .setTitle(activity + " · комментарий")
+                .setView(form)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .create();
+        commentDialog.setOnDismissListener(dialog -> {
+            commentDialog = null;
+            commentInput = null;
+            if (resumed && !isFinishing()) offerDraftOrPermission();
+        });
+        commentDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        input.requestFocus();
+        commentDialog.show();
+        AlertDialog editor = commentDialog;
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> saveComment(id, editor, input));
+    }
+
+    private void saveComment(long id, AlertDialog editor, EditText input) {
+        String note = input.getText().toString();
+        View save = editor.getButton(AlertDialog.BUTTON_POSITIVE);
+        save.setEnabled(false);
+        input.setEnabled(false);
+        Context context = getApplicationContext();
+        JOURNAL_WORK.execute(() -> {
+            try {
+                Journal.get(context).dao().comment(id, note);
+                main.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    editor.dismiss();
+                    if (resumed) refresh();
+                });
+            } catch (RuntimeException error) {
+                Log.e(TAG, "Saving comment", error);
+                main.post(() -> {
+                    if (isDestroyed() || isFinishing() || commentDialog != editor) return;
+                    save.setEnabled(true);
+                    input.setEnabled(true);
+                    if (resumed) toast("Не удалось сохранить комментарий");
+                });
+            }
+        });
+    }
+
+    private void offerDraftOrPermission() {
+        if (commentDialog != null) return;
+        if (pendingDraft != null && !getPreferences(MODE_PRIVATE)
+                .getBoolean("offeredDraft." + pendingDraft.id, false)) {
+            openDraft(pendingDraft.id);
+            return;
         }
-        return super.dispatchTouchEvent(event);
+        if (notificationPromptPending || active != null) {
+            notificationPromptPending = false;
+            requestNotifications();
+        }
+    }
+
+    private void openDraft(long phaseId) {
+        getPreferences(MODE_PRIVATE).edit().putBoolean("offeredDraft." + phaseId, true).apply();
+        startActivity(new Intent(this, DayTasksActivity.class).putExtra("phaseId", phaseId));
+    }
+
+    private void requestNotifications() {
+        if (Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                || getPreferences(MODE_PRIVATE).getBoolean("askedNotifications", false)) return;
+        getPreferences(MODE_PRIVATE).edit().putBoolean("askedNotifications", true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 30);
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private final class HistoryAdapter extends BaseAdapter {
+        List<Entry> entries = Collections.emptyList();
+
+        @Override public int getCount() { return entries.size(); }
+        @Override public Entry getItem(int position) { return entries.get(position); }
+        @Override public long getItemId(int position) { return getItem(position).id; }
+        @Override public boolean hasStableIds() { return true; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            Entry entry = getItem(position);
+            HistoryRow row = recycled instanceof HistoryRow ? (HistoryRow) recycled : new HistoryRow();
+            row.bind(entry);
+            return row;
+        }
+    }
+
+    private final class HistoryRow extends LinearLayout {
+        private final TextView name;
+        private final TextView range;
+        private final TextView phase;
+        private final TextView comment;
+        private final TextView edit;
+        private Entry entry;
+
+        HistoryRow() {
+            super(MainActivity.this);
+            setOrientation(VERTICAL);
+            LinearLayout box = card(MainActivity.this);
+            name = text(MainActivity.this, "", 17, INK, true);
+            range = label(MainActivity.this, "");
+            phase = button(MainActivity.this, "Закрытие дня · фаза 1", false, () -> openDraft(entry.id));
+            phase.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            comment = text(MainActivity.this, "", 15, INK, false);
+            edit = button(MainActivity.this, "Добавить комментарий", false, () -> editComment(entry));
+            edit.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            add(box, name, 0);
+            add(box, range, 5);
+            add(box, phase, 8);
+            add(box, comment, 8);
+            add(box, edit, 10);
+            add(this, box, 0);
+            gap(this, 10);
+        }
+
+        void bind(Entry entry) {
+            this.entry = entry;
+            String category = activityName(entry.type);
+            name.setText(category);
+            ZoneId zone = ZoneId.systemDefault();
+            var start = Instant.ofEpochMilli(entry.startTs).atZone(zone);
+            var end = Instant.ofEpochMilli(entry.endTs).atZone(zone);
+            range.setText(DATE_TIME.format(start) + " — "
+                    + (start.toLocalDate().equals(end.toLocalDate()) ? TIME.format(end) : DATE_TIME.format(end)));
+            phase.setVisibility(entry.phaseOne ? View.VISIBLE : View.GONE);
+            boolean hasText = hasComment(entry);
+            comment.setVisibility(hasText ? View.VISIBLE : View.GONE);
+            comment.setText(entry.comment);
+            String action = hasText ? "Изменить комментарий" : "Добавить комментарий";
+            edit.setText(action);
+            edit.setContentDescription(action + " · " + category + " · " + DATE_TIME.format(start));
+        }
     }
 }
