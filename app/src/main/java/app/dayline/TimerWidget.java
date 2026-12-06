@@ -1,101 +1,260 @@
 package app.dayline;
 
-import android.app.*;
-import android.appwidget.*;
-import android.content.*;
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProvider;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
-import android.os.*;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.View;
-import android.widget.*;
-import app.dayline.core.Model.*;
-import java.util.*;
-import java.util.concurrent.*;
+import android.widget.RemoteViews;
 
-/** A launcher-owned view; SQLite remains the source of truth for every timer. */
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 public final class TimerWidget extends AppWidgetProvider {
-    static final String CONTROL="app.dayline.widget.CONTROL",REFRESH="app.dayline.widget.REFRESH",PAGE="app.dayline.widget.PAGE";
-    private static final ExecutorService WORK=Executors.newSingleThreadExecutor();
-    static SharedPreferences settings(Context c){return c.getSharedPreferences("timer_widgets",Context.MODE_PRIVATE);}
-    static String key(int id){return "group_"+id;}
-    static long group(Context c,int id,Snapshot data){long value=settings(c).getLong(key(id),0);if(value!=0&&data.group(value)==null){settings(c).edit().putLong(key(id),0).putInt("page_"+id,0).apply();return 0;}return value;}
-    static boolean owns(Context c,int id){AppWidgetProviderInfo info=AppWidgetManager.getInstance(c).getAppWidgetInfo(id);return info!=null&&new ComponentName(c,TimerWidget.class).equals(info.provider);}
-    static List<Task> tasks(Snapshot data,long group){
-        List<Task> result=new ArrayList<>();Set<Long> active=new HashSet<>();for(Session s:data.sessions)if(s.running())active.add(s.taskId);
-        for(Task t:data.tasks)if(!t.archived&&(group==0||t.groupId==group))result.add(t);
-        result.sort(Comparator.comparing((Task t)->!active.contains(t.id)).thenComparingLong(t->t.groupId).thenComparingLong(t->t.id));return result;
-    }
-    static Intent open(Context c,long group){return new Intent(c,MainActivity.class).setData(Uri.parse("dayline://open/"+group)).putExtra("widgetGroup",group).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);}
-    static Intent command(Context c,int id,String action){return new Intent(c,TimerWidget.class).setAction(action).setData(Uri.parse("dayline://widget/"+id+"/"+action)).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,id);}
-    static RemoteViews taskView(Context c,int id,Snapshot data,Task task){
-        RemoteViews row=new RemoteViews(c.getPackageName(),R.layout.widget_task);Session running=data.running(task.id);Group group=data.group(task.groupId);
-        row.setTextViewText(R.id.widget_task_name,task.name);row.setTextViewText(R.id.widget_task_group,(running==null?"": "● Идёт · ")+group.name);
-        row.setTextColor(R.id.widget_task_group,running==null?Ui.MUTED:group.color);
-        row.setViewVisibility(R.id.widget_clock,running==null?View.GONE:View.VISIBLE);
-        long base=SystemClock.elapsedRealtime()-(running==null?0:Math.max(0,System.currentTimeMillis()-running.start));row.setChronometer(R.id.widget_clock,base,null,running!=null);
-        row.setTextViewText(R.id.widget_control,running==null?"▶":"■");row.setTextColor(R.id.widget_control,running==null?Ui.GREEN:Ui.WHITE);
-        row.setInt(R.id.widget_control,"setBackgroundResource",running==null?R.drawable.widget_play:R.drawable.widget_stop);
-        row.setContentDescription(R.id.widget_control,(running==null?"Запустить ":"Остановить ")+task.name);
-        long session=running==null?0:running.id,started=running==null?0:running.start;
-        Intent action=command(c,id,CONTROL).setData(Uri.parse("dayline://widget/"+id+"/task/"+task.id+"/"+session+"/"+started)).putExtra("task",task.id).putExtra("session",session).putExtra("started",started);
-        row.setOnClickPendingIntent(R.id.widget_control,PendingIntent.getBroadcast(c,id,action,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE));return row;
-    }
-    static RemoteViews views(Context c,int id,Snapshot data){
-        Bundle options=AppWidgetManager.getInstance(c).getAppWidgetOptions(id);
-        return new RemoteViews(pageViews(c,id,data,options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT,250)),pageViews(c,id,data,options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT,400)));
-    }
-    private static RemoteViews pageViews(Context c,int id,Snapshot data,int height){
-        long group=group(c,id,data);List<Task> tasks=tasks(data,group);int running=0;for(Task t:tasks)if(data.running(t.id)!=null)running++;
-        RemoteViews views=new RemoteViews(c.getPackageName(),R.layout.widget_timers);
-        views.setTextViewText(R.id.widget_scope,(group==0?"Все группы":data.group(group).name)+" · идёт: "+running);
-        PendingIntent open=PendingIntent.getActivity(c,id,open(c,group),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-        views.setOnClickPendingIntent(R.id.widget_title,open);views.setOnClickPendingIntent(R.id.widget_open,open);views.setOnClickPendingIntent(R.id.widget_empty,open);
-        views.setOnClickPendingIntent(R.id.widget_refresh,PendingIntent.getBroadcast(c,id,command(c,id,REFRESH),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE));
-        Intent config=new Intent(c,WidgetConfigActivity.class).setData(Uri.parse("dayline://widget/"+id+"/configure")).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,id);
-        views.setOnClickPendingIntent(R.id.widget_settings,PendingIntent.getActivity(c,id,config,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE));
+    static final int MIN_CATEGORIES = 4;
+    static final int MAX_CATEGORIES = 6;
+    static final String RECONFIGURE = "app.dayline.widget.RECONFIGURE";
+    private static final String CONTROL = "app.dayline.widget.CONTROL";
+    private static final String TYPE = "categoryType";
+    private static final String ACTIVE_ID = "activeId";
+    private static final String LATEST_ID = "latestId";
+    private static final String TAG = "DaylineWidget";
+    private static final String[] DEFAULT_TYPES = {"sleep", "break", "move", "work"};
+    private static final int[] CONTROLS = {
+            R.id.widget_category_1, R.id.widget_category_2, R.id.widget_category_3,
+            R.id.widget_category_4, R.id.widget_category_5, R.id.widget_category_6
+    };
+    private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
 
-        float scale=Math.max(1,c.getResources().getConfiguration().fontScale);int perPage=Math.max(1,Math.min(8,(int)((height-180)/(96*scale))));
-        int pages=Math.max(1,(tasks.size()+perPage-1)/perPage),page=Math.max(0,Math.min(pages-1,settings(c).getInt("page_"+id,0)));
-        views.removeAllViews(R.id.widget_tasks);
-        for(int n=page*perPage;n<Math.min(tasks.size(),(page+1)*perPage);n++)views.addView(R.id.widget_tasks,taskView(c,id,data,tasks.get(n)));
-        views.setViewVisibility(R.id.widget_empty,tasks.isEmpty()?View.VISIBLE:View.GONE);
-        views.setViewVisibility(R.id.widget_pages,pages>1?View.VISIBLE:View.GONE);views.setTextViewText(R.id.widget_page,(page+1)+" / "+pages);
-        views.setContentDescription(R.id.widget_page,"Страница "+(page+1)+" из "+pages);
-        for(int direction:new int[]{-1,1}){int view=direction<0?R.id.widget_previous:R.id.widget_next;boolean enabled=direction<0?page>0:page<pages-1;
-            Intent turn=command(c,id,PAGE).setData(Uri.parse("dayline://widget/"+id+"/page/"+page+"/"+direction)).putExtra("page",page).putExtra("direction",direction);
-            views.setOnClickPendingIntent(view,PendingIntent.getBroadcast(c,id,turn,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE));views.setBoolean(view,"setEnabled",enabled);views.setTextColor(view,enabled?Ui.GREEN:Ui.MUTED);
+    private static SharedPreferences settings(Context context) {
+        return context.getSharedPreferences("timer_widgets", Context.MODE_PRIVATE);
+    }
+
+    private static String key(int id) {
+        return "categories_" + id;
+    }
+
+    static boolean owns(Context context, int id) {
+        if (id == AppWidgetManager.INVALID_APPWIDGET_ID) return false;
+        AppWidgetProviderInfo info = AppWidgetManager.getInstance(context).getAppWidgetInfo(id);
+        return info != null && new ComponentName(context, TimerWidget.class).equals(info.provider);
+    }
+
+    // Widget categories are selected by hand per instance. Their positions stay stable
+    // and the widget can render offline without maintaining a frequency ranking.
+    static Set<String> selectedTypes(Context context, int id, List<Category> categories) {
+        Set<String> saved = settings(context).getStringSet(key(id), null);
+        Set<String> selected = new LinkedHashSet<>();
+        if (saved != null) {
+            for (Category category : categories) {
+                if (saved.contains(category.type) && selected.size() < MAX_CATEGORIES) {
+                    selected.add(category.type);
+                }
+            }
+        }
+        for (String type : DEFAULT_TYPES) {
+            if (selected.size() >= MIN_CATEGORIES) break;
+            if (findCategory(categories, type) != null) selected.add(type);
+        }
+        for (Category category : categories) {
+            if (selected.size() >= MIN_CATEGORIES) break;
+            selected.add(category.type);
+        }
+        return selected;
+    }
+
+    static void saveSelection(Context context, int id, Set<String> types) {
+        settings(context).edit().putStringSet(key(id), new HashSet<>(types))
+                .remove("group_" + id).remove("page_" + id).apply();
+        Context app = context.getApplicationContext();
+        enqueue(() -> render(app, new int[]{id}), null);
+    }
+
+    static void updateAll(Context context) {
+        Context app = context.getApplicationContext();
+        enqueue(() -> renderAll(app), null);
+    }
+
+    private static void renderAll(Context context) {
+        AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        render(context, manager.getAppWidgetIds(new ComponentName(context, TimerWidget.class)));
+    }
+
+    private static void render(Context context, int[] ids) {
+        if (ids.length == 0) return;
+        Journal journal = Journal.get(context);
+        WidgetState state = journal.runInTransaction(() -> {
+            JournalDao dao = journal.dao();
+            return new WidgetState(dao.categories(), dao.active(), dao.latestEventId());
+        });
+        AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        for (int id : ids) {
+            if (owns(context, id)) manager.updateAppWidget(id, views(context, id, state));
+        }
+    }
+
+    private static RemoteViews views(Context context, int id, WidgetState state) {
+        RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_timers);
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        Intent open = new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        views.setOnClickPendingIntent(R.id.widget_title, PendingIntent.getActivity(context, id, open, flags));
+
+        Intent setup = new Intent(context, WidgetConfigActivity.class).setAction(RECONFIGURE)
+                .setData(widgetUri(id).appendPath("configure").build())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+        views.setOnClickPendingIntent(R.id.widget_settings, PendingIntent.getActivity(context, id, setup, flags));
+
+        Entry active = state.active;
+        long activeId = active == null ? 0 : active.id;
+        Category activeCategory = active == null ? null : findCategory(state.categories, active.type);
+        String activeName = active == null ? "" : activeCategory == null ? active.type : activeCategory.name;
+        views.setTextViewText(R.id.widget_status, active == null
+                ? context.getString(R.string.widget_idle)
+                : context.getString(R.string.widget_active, activeName));
+        views.setViewVisibility(R.id.widget_clock, active == null ? View.GONE : View.VISIBLE);
+        long age = active == null ? 0 : Math.max(0, System.currentTimeMillis() - active.startTs);
+        views.setChronometer(R.id.widget_clock, SystemClock.elapsedRealtime() - age, null, active != null);
+
+        Set<String> selected = selectedTypes(context, id, state.categories);
+        List<Category> shown = new ArrayList<>();
+        for (Category category : state.categories) {
+            if (selected.contains(category.type)) shown.add(category);
+        }
+        views.setViewVisibility(R.id.widget_first_row, shown.isEmpty() ? View.GONE : View.VISIBLE);
+        views.setViewVisibility(R.id.widget_second_row, shown.size() < 3 ? View.GONE : View.VISIBLE);
+        views.setViewVisibility(R.id.widget_third_row, shown.size() < 5 ? View.GONE : View.VISIBLE);
+        views.setViewVisibility(R.id.widget_empty, shown.isEmpty() ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < CONTROLS.length; i++) {
+            int control = CONTROLS[i];
+            if (i >= shown.size()) {
+                views.setViewVisibility(control, View.INVISIBLE);
+                views.setOnClickPendingIntent(control, null);
+                continue;
+            }
+            Category category = shown.get(i);
+            boolean running = active != null && active.type.equals(category.type);
+            views.setViewVisibility(control, View.VISIBLE);
+            views.setTextViewText(control, context.getString(running ? R.string.widget_stop_label
+                    : R.string.widget_start_label, category.name));
+            views.setTextColor(control, running ? Ui.WHITE : Ui.GREEN);
+            views.setInt(control, "setBackgroundResource", running ? R.drawable.widget_stop : R.drawable.widget_play);
+            views.setContentDescription(control, context.getString(running ? R.string.widget_stop
+                    : R.string.widget_start, category.name));
+            Intent tap = new Intent(context, TimerWidget.class).setAction(CONTROL)
+                    .setData(widgetUri(id).appendPath(category.type).appendPath(Long.toString(activeId))
+                            .appendPath(Long.toString(state.latestId)).build())
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    .putExtra(TYPE, category.type)
+                    .putExtra(ACTIVE_ID, activeId)
+                    .putExtra(LATEST_ID, state.latestId);
+            views.setOnClickPendingIntent(control, PendingIntent.getBroadcast(context, id, tap, flags));
         }
         return views;
     }
-    static void update(Context c,int id,Snapshot data){
-        if(!owns(c,id))return;AppWidgetManager manager=AppWidgetManager.getInstance(c);manager.updateAppWidget(id,views(c,id,data));
 
+    private static Uri.Builder widgetUri(int id) {
+        return new Uri.Builder().scheme("dayline").authority("widget").appendPath(Integer.toString(id));
     }
-    private static void updateAll(Context c){int[] ids=AppWidgetManager.getInstance(c).getAppWidgetIds(new ComponentName(c,TimerWidget.class));if(ids.length==0)return;Snapshot data=Store.get(c).widgetSnapshot();for(int id:ids)update(c,id,data);}
-    static void refresh(Context context){Context c=context.getApplicationContext();WORK.execute(()->{try{updateAll(c);}catch(RuntimeException e){android.util.Log.w("DaylineWidget","Could not refresh widgets",e);}});}
-    private void async(Context c,Runnable action){PendingResult result=goAsync();WORK.execute(()->{try{action.run();}catch(RuntimeException e){android.util.Log.w("DaylineWidget","Widget action failed",e);new Handler(Looper.getMainLooper()).post(()->Toast.makeText(c,"Не удалось обновить виджет. Откройте Dayline и повторите действие.",Toast.LENGTH_LONG).show());}finally{result.finish();}});}
-    @Override public void onReceive(Context c,Intent intent){
-        String action=intent.getAction();
-        if(CONTROL.equals(action)||REFRESH.equals(action)||PAGE.equals(action)){
-            int id=intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,AppWidgetManager.INVALID_APPWIDGET_ID);
-            async(c,()->{
-                if(!owns(c,id))return;
-                if(PAGE.equals(action)){int direction=intent.getIntExtra("direction",0);if(direction!=1&&direction!=-1)return;settings(c).edit().putInt("page_"+id,Math.max(0,intent.getIntExtra("page",0)+direction)).apply();update(c,id,Store.get(c).widgetSnapshot());return;}
-                if(CONTROL.equals(action)){
-                    Store store=Store.get(c);Snapshot data=store.widgetSnapshot();Task task=data.task(intent.getLongExtra("task",0));long group=group(c,id,data);
-                    if(task!=null&&!task.archived&&(group==0||task.groupId==group)){
-                        settings(c).edit().putInt("page_"+id,0).apply();store.controlTimer(task.id,intent.getLongExtra("session",0),intent.getLongExtra("started",0),System.currentTimeMillis());
-                        try{TimerService.sync(c);}catch(RuntimeException e){android.util.Log.w("DaylineWidget","Timer saved; notification unavailable",e);}
-                        c.sendBroadcast(new Intent(TimerService.CHANGED).setPackage(c.getPackageName()));
-                    }
-                }
-                updateAll(c);
-            });return;
+
+    private static Category findCategory(List<Category> categories, String type) {
+        for (Category category : categories) {
+            if (category.type.equals(type)) return category;
         }
-        if(Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)||Intent.ACTION_TIME_CHANGED.equals(action)||Intent.ACTION_TIMEZONE_CHANGED.equals(action)){async(c,()->updateAll(c));return;}
-        super.onReceive(c,intent);
+        return null;
     }
-    @Override public void onUpdate(Context c,AppWidgetManager manager,int[] ids){async(c,()->{Snapshot data=Store.get(c).widgetSnapshot();for(int id:ids)update(c,id,data);});}
-    @Override public void onAppWidgetOptionsChanged(Context c,AppWidgetManager manager,int id,Bundle options){async(c,()->update(c,id,Store.get(c).widgetSnapshot()));}
-    @Override public void onDeleted(Context c,int[] ids){SharedPreferences.Editor edit=settings(c).edit();for(int id:ids)edit.remove(key(id)).remove("page_"+id);edit.apply();}
-    @Override public void onRestored(Context c,int[] oldIds,int[] newIds){SharedPreferences prefs=settings(c);SharedPreferences.Editor edit=prefs.edit();for(int i=0;i<oldIds.length;i++)edit.putLong(key(newIds[i]),prefs.getLong(key(oldIds[i]),0)).remove(key(oldIds[i]));edit.apply();}
+
+    @Override public void onReceive(Context context, Intent intent) {
+        String action = intent.getAction();
+        Context app = context.getApplicationContext();
+        if (CONTROL.equals(action)) {
+            long now = System.currentTimeMillis();
+            int id = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
+            String type = intent.getStringExtra(TYPE);
+            long activeId = intent.getLongExtra(ACTIVE_ID, -1);
+            long latestId = intent.getLongExtra(LATEST_ID, -1);
+            if (type == null || activeId < 0 || latestId < 0) return;
+            enqueue(() -> {
+                if (!owns(app, id)) return;
+                List<Category> categories = Journal.get(app).dao().categories();
+                if (selectedTypes(app, id, categories).contains(type)) {
+                    Tracker.switchFromWidget(app, type, activeId, latestId, now);
+                }
+                // Also refresh stale taps when a launcher kept an older set of views.
+                render(app, new int[]{id});
+            }, goAsync());
+            return;
+        }
+        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
+                || Intent.ACTION_TIME_CHANGED.equals(action) || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+            enqueue(() -> renderAll(app), goAsync());
+            return;
+        }
+        super.onReceive(context, intent);
+    }
+
+    @Override public void onUpdate(Context context, AppWidgetManager manager, int[] ids) {
+        Context app = context.getApplicationContext();
+        enqueue(() -> render(app, ids), goAsync());
+    }
+
+    @Override public void onAppWidgetOptionsChanged(Context context, AppWidgetManager manager, int id, Bundle options) {
+        Context app = context.getApplicationContext();
+        enqueue(() -> render(app, new int[]{id}), goAsync());
+    }
+
+    @Override public void onDeleted(Context context, int[] ids) {
+        SharedPreferences.Editor edit = settings(context).edit();
+        for (int id : ids) edit.remove(key(id)).remove("group_" + id).remove("page_" + id);
+        edit.apply();
+    }
+
+    @Override public void onRestored(Context context, int[] oldIds, int[] newIds) {
+        SharedPreferences prefs = settings(context);
+        SharedPreferences.Editor edit = prefs.edit();
+        for (int id : oldIds) edit.remove(key(id)).remove("group_" + id).remove("page_" + id);
+        for (int i = 0; i < oldIds.length; i++) {
+            Set<String> saved = prefs.getStringSet(key(oldIds[i]), null);
+            if (saved != null) edit.putStringSet(key(newIds[i]), new HashSet<>(saved));
+        }
+        edit.apply();
+    }
+
+    private static void enqueue(Runnable work, PendingResult result) {
+        WORK.execute(() -> {
+            try {
+                work.run();
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Widget update failed", error);
+            } finally {
+                if (result != null) result.finish();
+            }
+        });
+    }
+
+    private static final class WidgetState {
+        final List<Category> categories;
+        final Entry active;
+        final long latestId;
+
+        WidgetState(List<Category> categories, Entry active, long latestId) {
+            this.categories = categories;
+            this.active = active;
+            this.latestId = latestId;
+        }
+    }
 }

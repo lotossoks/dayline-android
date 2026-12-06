@@ -1,18 +1,20 @@
 <resources>
-    <string name="widget_previous_symbol" translatable="false">‹</string>
-    <string name="widget_next_symbol" translatable="false">›</string>
-    <string name="widget_previous">Предыдущие задачи</string>
-    <string name="widget_next">Следующие задачи</string>
     <string name="widget_brand" translatable="false">Dayline</string>
-    <string name="widget_refresh_symbol" translatable="false">↻</string>
     <string name="widget_settings_symbol" translatable="false">⚙</string>
     <string name="widget_name">Dayline · таймеры</string>
-    <string name="widget_description">Задачи и активные таймеры</string>
+    <string name="widget_description">Запуск и остановка занятий</string>
     <string name="widget_open">Открыть Dayline</string>
-    <string name="widget_refresh">Обновить таймеры</string>
-    <string name="widget_settings">Настроить группу виджета</string>
-    <string name="widget_empty">Здесь пока нет открытых задач.\nНажмите, чтобы добавить в Dayline.</string>
-    <string name="widget_preview_active">● Задача в работе       ■\n00:24:15</string>
-    <string name="widget_preview_start">Следующая задача      ▶</string>
-    <item type="id" name="widget_group_choice" />
+    <string name="widget_settings">Настроить занятия виджета</string>
+    <string name="widget_loading">Загрузка занятий…</string>
+    <string name="widget_empty">Добавьте занятия в Dayline</string>
+    <string name="widget_idle">Таймер остановлен</string>
+    <string name="widget_active">Сейчас идёт: %1$s</string>
+    <string name="widget_start_label">▶ %1$s</string>
+    <string name="widget_stop_label">■ %1$s</string>
+    <string name="widget_start">Запустить %1$s</string>
+    <string name="widget_stop">Остановить %1$s</string>
+    <string name="widget_preview_sleep">▶ Сон</string>
+    <string name="widget_preview_break">▶ Отдых</string>
+    <string name="widget_preview_move">▶ Перемещение</string>
+    <string name="widget_preview_work">▶ Работа</string>
 </resources>

@@ -1,30 +1,147 @@
 package app.dayline;
 
 import android.app.Activity;
-import android.appwidget.*;
-import android.content.*;
-import android.os.*;
-import android.view.*;
-import android.widget.*;
-import app.dayline.core.Model.*;
-import java.util.*;
+import android.appwidget.AppWidgetManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.util.Log;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 import static app.dayline.Ui.*;
 
 public final class WidgetConfigActivity extends Activity {
+    private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
+
     private int widgetId;
-    @Override public void onCreate(Bundle saved){
-        super.onCreate(saved);setResult(RESULT_CANCELED);
-        widgetId=getIntent().getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,AppWidgetManager.INVALID_APPWIDGET_ID);
-        if(!TimerWidget.owns(this,widgetId)){finish();return;}
-        Snapshot data=Store.get(this).widgetSnapshot();List<Group> groups=new ArrayList<>();groups.add(new Group(0,"Все группы",GREEN));groups.addAll(data.groups);
-        long selected=saved==null?TimerWidget.group(this,widgetId,data):saved.getLong("group");
-        LinearLayout content=column(this);pad(content,24,24);content.setBackgroundColor(BG);
-        if(Build.VERSION.SDK_INT>=30){getWindow().setDecorFitsSystemWindows(false);content.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(this,24)+bars.left,dp(this,24)+bars.top,dp(this,24)+bars.right,dp(this,24)+bars.bottom);return insets;});}
-        add(content,text(this,"Виджет Dayline",26,INK,true),0);add(content,label(this,"Запускайте и останавливайте задачи прямо с рабочего стола. Активные таймеры всегда сверху."),12);
-        add(content,text(this,"Какие задачи показывать",17,INK,true),28);Spinner choice=new Spinner(this);choice.setId(R.id.widget_group_choice);choice.setContentDescription("Группа задач для виджета");choice.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,groups));for(int i=0;i<groups.size();i++)if(groups.get(i).id==selected)choice.setSelection(i);add(content,choice,12);
-        add(content,label(this,"Можно разместить несколько виджетов с разными группами. Стрелки внизу переключают страницы задач; размер меняется долгим нажатием на рабочем столе."),22);
-        add(content,button(this,"Сохранить виджет",true,()->{long group=((Group)choice.getSelectedItem()).id;TimerWidget.settings(this).edit().putLong(TimerWidget.key(widgetId),group).putInt("page_"+widgetId,0).apply();TimerWidget.refresh(this);setResult(RESULT_OK,new Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,widgetId));finish();}),26);
-        add(content,button(this,"Отмена",false,this::finish),10);ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.addView(content);setContentView(scroll);
+    private boolean hostConfiguration;
+    private boolean hasSelection;
+    private final Set<String> selected = new LinkedHashSet<>();
+    private final Map<String, CheckBox> choices = new LinkedHashMap<>();
+    private LinearLayout list;
+    private TextView save;
+    private TextView count;
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        String action = getIntent().getAction();
+        hostConfiguration = AppWidgetManager.ACTION_APPWIDGET_CONFIGURE.equals(action);
+        widgetId = getIntent().getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
+        if (hostConfiguration) setResult(RESULT_CANCELED, resultIntent());
+        if ((!hostConfiguration && !TimerWidget.RECONFIGURE.equals(action)) || !TimerWidget.owns(this, widgetId)) {
+            finish();
+            return;
+        }
+
+        LinearLayout content = column(this);
+        pad(content, 20, 20);
+        content.setBackgroundColor(BG);
+        add(content, text(this, "Виджет Dayline", 26, INK, true), 0);
+        add(content, label(this, "Выберите от 4 до 6 занятий для рабочего стола"), 10);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        list = column(this);
+        add(list, label(this, "Загрузка занятий…"), 14);
+        scroll.addView(list);
+        content.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        count = label(this, "");
+        add(content, count, 10);
+        save = button(this, "Сохранить виджет", true, this::save);
+        save.setEnabled(false);
+        add(content, save, 8);
+        add(content, button(this, "Отмена", false, this::finish), 8);
+        setContentView(content);
+
+        ArrayList<String> restored = saved == null ? null : saved.getStringArrayList("categories");
+        if (restored != null) {
+            hasSelection = true;
+            selected.addAll(restored);
+        }
+        load(restored);
     }
-    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);Spinner choice=findViewById(R.id.widget_group_choice);if(choice!=null&&choice.getSelectedItem()!=null)out.putLong("group",((Group)choice.getSelectedItem()).id);}
+
+    private void load(ArrayList<String> restored) {
+        Context context = getApplicationContext();
+        WORK.execute(() -> {
+            try {
+                List<Category> categories = Journal.get(context).dao().categories();
+                Set<String> configured = TimerWidget.selectedTypes(context, widgetId, categories);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    render(categories, restored == null ? configured : new LinkedHashSet<>(restored));
+                });
+            } catch (RuntimeException error) {
+                Log.e("DaylineWidget", "Reading widget configuration", error);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    list.removeAllViews();
+                    add(list, button(this, "Повторить загрузку занятий", false, () -> load(restored)), 14);
+                });
+            }
+        });
+    }
+
+    private void render(List<Category> categories, Set<String> initial) {
+        list.removeAllViews();
+        choices.clear();
+        selected.clear();
+        for (Category category : categories) {
+            CheckBox option = new CheckBox(this);
+            option.setText(category.name);
+            option.setMinHeight(dp(this, 48));
+            option.setTextColor(INK);
+            option.setChecked(initial.contains(category.type));
+            if (option.isChecked()) selected.add(category.type);
+            choices.put(category.type, option);
+            option.setOnCheckedChangeListener((control, checked) -> {
+                if (checked) selected.add(category.type);
+                else selected.remove(category.type);
+                updateSelection();
+            });
+            add(list, option, 4);
+        }
+        hasSelection = true;
+        updateSelection();
+    }
+
+    private void updateSelection() {
+        int size = selected.size();
+        count.setText("Выбрано " + size + " из " + TimerWidget.MAX_CATEGORIES);
+        save.setEnabled(size >= TimerWidget.MIN_CATEGORIES && size <= TimerWidget.MAX_CATEGORIES);
+        for (Map.Entry<String, CheckBox> choice : choices.entrySet()) {
+            choice.getValue().setEnabled(size < TimerWidget.MAX_CATEGORIES || selected.contains(choice.getKey()));
+        }
+    }
+
+    private void save() {
+        if (selected.size() < TimerWidget.MIN_CATEGORIES || selected.size() > TimerWidget.MAX_CATEGORIES) return;
+        if (TimerWidget.owns(this, widgetId)) {
+            TimerWidget.saveSelection(getApplicationContext(), widgetId, selected);
+            if (hostConfiguration) setResult(RESULT_OK, resultIntent());
+        }
+        finish();
+    }
+
+    private Intent resultIntent() {
+        return new Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (hasSelection) out.putStringArrayList("categories", new ArrayList<>(selected));
+    }
 }
