@@ -2,6 +2,9 @@ package app.dayline;
 
 import android.Manifest;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
@@ -65,10 +68,42 @@ public final class SettingsActivity extends JournalActivity {
     }
 
     private void pinWidget() {
-        android.appwidget.AppWidgetManager manager = getSystemService(android.appwidget.AppWidgetManager.class);
-        if (manager != null && manager.isRequestPinAppWidgetSupported()
-                && manager.requestPinAppWidget(new android.content.ComponentName(this, TimerWidget.class), null, null)) return;
-        message("Зажмите свободное место на рабочем столе и выберите Dayline в списке виджетов.");
+        AppWidgetManager manager = getSystemService(AppWidgetManager.class);
+        if (manager == null) return;
+        ComponentName compact = new ComponentName(this, CompactTimerWidget.class);
+        int[] placed = manager.getAppWidgetIds(compact);
+        List<String> labels = new ArrayList<>();
+        labels.add("Добавить полный виджет");
+        labels.add("Добавить компактный виджет");
+        for (int id : placed) {
+            Set<String> types = TimerWidget.selectedTypes(this, id, categories, true);
+            List<String> names = new ArrayList<>();
+            for (Category category : categories) if (types.contains(category.type)) names.add(category.name);
+            labels.add("Настроить №" + id + " · " + String.join(", ", names));
+        }
+        new AlertDialog.Builder(this).setTitle("Виджеты рабочего стола")
+                .setItems(labels.toArray(new String[0]), (dialog, index) -> {
+                    if (index >= 2) {
+                        startActivity(new Intent(this, WidgetConfigActivity.class).setAction(TimerWidget.RECONFIGURE)
+                                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, placed[index - 2]));
+                        return;
+                    }
+                    ComponentName provider = index == 1 ? compact
+                            : new ComponentName(this, TimerWidget.class);
+                    if (manager.isRequestPinAppWidgetSupported()) {
+                        PendingIntent configure = null;
+                        if (index == 1) {
+                            // The launcher fills in the new appWidgetId when pinning succeeds.
+                            Intent edit = new Intent(this, WidgetConfigActivity.class).setAction(TimerWidget.RECONFIGURE);
+                            int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_CANCEL_CURRENT;
+                            if (android.os.Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
+                            configure = PendingIntent.getActivity(this, 0, edit, flags);
+                        }
+                        if (manager.requestPinAppWidget(provider, null, configure)) return;
+                    }
+                    message("Зажмите свободное место на рабочем столе и выберите Dayline в списке виджетов.");
+                })
+                .setNegativeButton("Отмена", null).show();
     }
 
     private void edit(Category existing) {

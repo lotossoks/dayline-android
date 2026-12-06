@@ -27,6 +27,8 @@ public final class WidgetConfigActivity extends Activity {
 
     private int widgetId;
     private boolean hostConfiguration;
+    private boolean compact;
+    private int minimum;
     private boolean hasSelection;
     private final Set<String> selected = new LinkedHashSet<>();
     private final Map<String, CheckBox> choices = new LinkedHashMap<>();
@@ -40,16 +42,19 @@ public final class WidgetConfigActivity extends Activity {
         hostConfiguration = AppWidgetManager.ACTION_APPWIDGET_CONFIGURE.equals(action);
         widgetId = getIntent().getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
         if (hostConfiguration) setResult(RESULT_CANCELED, resultIntent());
-        if ((!hostConfiguration && !TimerWidget.RECONFIGURE.equals(action)) || !TimerWidget.owns(this, widgetId)) {
+        Class<? extends TimerWidget> provider = TimerWidget.provider(this, widgetId);
+        if ((!hostConfiguration && !TimerWidget.RECONFIGURE.equals(action)) || provider == null) {
             finish();
             return;
         }
 
+        compact = provider == CompactTimerWidget.class;
+        minimum = compact ? 1 : TimerWidget.MIN_CATEGORIES;
         LinearLayout content = column(this);
         pad(content, 20, 20);
         content.setBackgroundColor(BG);
-        add(content, text(this, "Виджет Dayline", 26, INK, true), 0);
-        add(content, label(this, "Выберите от 4 до 6 занятий для рабочего стола"), 10);
+        add(content, text(this, compact ? "Компактный виджет Dayline" : "Виджет Dayline", 26, INK, true), 0);
+        add(content, label(this, "Выберите от " + minimum + " до 6 занятий для рабочего стола"), 10);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -79,7 +84,7 @@ public final class WidgetConfigActivity extends Activity {
         WORK.execute(() -> {
             try {
                 List<Category> categories = Journal.get(context).dao().categories();
-                Set<String> configured = TimerWidget.selectedTypes(context, widgetId, categories);
+                Set<String> configured = TimerWidget.selectedTypes(context, widgetId, categories, compact);
                 runOnUiThread(() -> {
                     if (isDestroyed() || isFinishing()) return;
                     render(categories, restored == null ? configured : new LinkedHashSet<>(restored));
@@ -121,15 +126,15 @@ public final class WidgetConfigActivity extends Activity {
     private void updateSelection() {
         int size = selected.size();
         count.setText("Выбрано " + size + " из " + TimerWidget.MAX_CATEGORIES);
-        save.setEnabled(size >= TimerWidget.MIN_CATEGORIES && size <= TimerWidget.MAX_CATEGORIES);
+        save.setEnabled(size >= minimum && size <= TimerWidget.MAX_CATEGORIES);
         for (Map.Entry<String, CheckBox> choice : choices.entrySet()) {
             choice.getValue().setEnabled(size < TimerWidget.MAX_CATEGORIES || selected.contains(choice.getKey()));
         }
     }
 
     private void save() {
-        if (selected.size() < TimerWidget.MIN_CATEGORIES || selected.size() > TimerWidget.MAX_CATEGORIES) return;
-        if (TimerWidget.owns(this, widgetId)) {
+        if (selected.size() < minimum || selected.size() > TimerWidget.MAX_CATEGORIES) return;
+        if (TimerWidget.provider(this, widgetId) == (compact ? CompactTimerWidget.class : TimerWidget.class)) {
             TimerWidget.saveSelection(getApplicationContext(), widgetId, selected);
             if (hostConfiguration) setResult(RESULT_OK, resultIntent());
         }
