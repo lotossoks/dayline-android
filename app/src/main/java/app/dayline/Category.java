@@ -16,6 +16,11 @@ public final class Category {
     @PrimaryKey @NonNull public String type = "";
     @NonNull public String name = "";
     @NonNull public String role = OTHER;
+    @ColumnInfo(name = "remind_break", defaultValue = "0") public boolean remindBreak;
     public int color;
     @ColumnInfo(name = "calendar_title") public String calendarTitle;
+
+    public static boolean defaultBreakReminder(String role) {
+        return WORK.equals(role) || STUDY.equals(role);
+    }
 }

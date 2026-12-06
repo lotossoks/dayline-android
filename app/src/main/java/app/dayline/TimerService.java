@@ -30,11 +30,12 @@ public final class TimerService extends Service {
     private static boolean starting;
     private Running shown;
 
-    private record Running(long id, long start, String type, String label) {}
+    private record Running(long id, long start, String type, String label, long countdownUntil, boolean reminderDue) {}
 
-    static void update(Context context, Activity active, String label) {
+    static void update(Context context, Activity active, String label, Breaks.Status status) {
         MAIN.post(() -> {
-            desired = active == null ? null : new Running(active.id(), active.start(), active.type(), label);
+            desired = active == null ? null : new Running(active.id(), active.start(), active.type(), label,
+                    status.countdownUntil(), status.requestId() > 0);
             reconcile(context);
         });
     }
@@ -58,7 +59,7 @@ public final class TimerService extends Service {
         super.onCreate();
         NotificationChannel channel = new NotificationChannel(CHANNEL, "Работающий таймер",
                 NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Текущее занятие и время с его начала");
+        channel.setDescription("Текущее занятие и время до перерыва или с начала занятия");
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
     }
 
@@ -94,9 +95,15 @@ public final class TimerService extends Service {
                     .setData(Uri.parse("dayline://timer/" + current.id()))
                     .putExtra(ENTRY, current.id()).putExtra(TYPE, current.type());
             PendingIntent stopAction = PendingIntent.getService(this, NOTICE_ID, stop, PendingIntent.FLAG_IMMUTABLE);
-            notification.setContentTitle(current.label()).setContentText("Идёт учёт")
-                    .setWhen(current.start()).setUsesChronometer(true)
+            notification.setContentTitle(current.label()).setShowWhen(true).setUsesChronometer(true)
                     .addAction(new Notification.Action.Builder(null, "Стоп", stopAction).build());
+            if (current.countdownUntil() > 0) {
+                notification.setContentText("До перерыва")
+                        .setWhen(current.countdownUntil()).setChronometerCountDown(true);
+            } else {
+                notification.setContentText(current.reminderDue() ? "Время сделать перерыв" : "Идёт учёт")
+                        .setWhen(current.start());
+            }
         }
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTICE_ID, notification.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);

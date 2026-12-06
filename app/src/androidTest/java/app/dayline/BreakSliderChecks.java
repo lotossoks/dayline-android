@@ -2,6 +2,9 @@ package app.dayline;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Rect;
@@ -40,29 +43,42 @@ public final class BreakSliderChecks {
         Context context = instrumentation.getTargetContext();
         Journal journal = Journal.get(context);
         SupportSQLiteDatabase db = journal.getOpenHelper().getWritableDatabase();
-        long startedAt = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(3);
+        long startedAt = System.currentTimeMillis();
+        long interval = TimeUnit.MINUTES.toMillis(Breaks.threshold(context));
         check(journal.dao().active() == null, "Break UI check requires an idle test journal");
-        check(journal.dao().switchTo("work", 0, startedAt), "seed a due break");
+        db.execSQL("DELETE FROM break_reminder");
+        check(journal.dao().switchTo("work", 0, startedAt), "start an opted-in category");
         long workId = journal.dao().active().id;
-        // Pin a current reminder for this test even when an earlier scenario skipped the day.
-        db.execSQL("INSERT OR REPLACE INTO break_reminder (singleton, request_id, trigger_at, "
-                + "snooze_count, snoozed_until, skipped_at, handled_entry, notified_due) "
-                + "VALUES (1, 2002, ?, 0, 0, 0, ?, 0)", new Object[]{System.currentTimeMillis() - 1, workId});
-        long requestId = 2002;
         long from = System.currentTimeMillis();
         try {
-            Activity stale = open(context, requestId - 1);
+            checkCategorySwitch(context, journal.dao(), startedAt);
+            Activity stale = open(context, Long.MAX_VALUE);
             awaitNode(STALE);
             check(node(SLIDER) == null && node(TAKE) == null && node(SKIP) == null,
                     "stale notification exposes no actions for the current reminder");
+            context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            await(() -> {
+                Notification timer = posted(context, "active_timers");
+                return timer != null && timer.when == startedAt + interval
+                        && timer.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER)
+                        && timer.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN);
+            }, "ongoing notification counts down to the entry deadline while Dayline is in the background");
             instrumentation.runOnMainSync(stale::finish);
             check(snoozes(journal, from) == 0, "stale notification leaves the journal untouched");
 
-            android.app.NotificationManager notifications = context.getSystemService(android.app.NotificationManager.class);
-            android.app.PendingIntent action = null;
-            for (var posted : notifications.getActiveNotifications()) {
-                if ("break_reminders".equals(posted.getNotification().getChannelId())) action = posted.getNotification().contentIntent;
+            // Advance the fixture close to its deadline, then let the real scheduled wake deliver it.
+            db.execSQL("UPDATE event SET start_ts = ? WHERE id = ?",
+                    new Object[]{System.currentTimeMillis() - interval + 1500, workId});
+            Breaks.refresh(context);
+            await(() -> posted(context, "break_reminders") != null, "threshold posts a break notification in background");
+            check(journal.dao().active().id == workId, "crossing the threshold keeps the same timer running");
+            long requestId;
+            try (var row = db.query("SELECT request_id FROM break_reminder WHERE singleton = 1")) {
+                check(row.moveToFirst(), "persisted reminder");
+                requestId = row.getLong(0);
             }
+            PendingIntent action = posted(context, "break_reminders").contentIntent;
             check(action != null, "actual break notification with an opening action");
             Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(BreakActivity.class.getName(), null, false);
             Activity dismissed;
@@ -135,8 +151,9 @@ public final class BreakSliderChecks {
             long resumed = Math.max(breakEntry.startTs + 1, System.currentTimeMillis() - 1);
             check(journal.dao().switchTo("work", breakEntry.id, resumed), "resume work after a break");
             long newRequest = requestId + 1;
-            db.execSQL("UPDATE break_reminder SET request_id = ?, trigger_at = ?, snooze_count = 0, "
-                    + "snoozed_until = 0, skipped_at = 0, handled_entry = ? WHERE singleton = 1", new Object[]{newRequest, resumed, journal.dao().active().id});
+            // Advance the entire test timeline so the next entry is also due.
+            db.execSQL("UPDATE event SET start_ts = start_ts - ?, end_ts = end_ts - ? WHERE id >= ?",
+                    new Object[]{interval + 1000, interval + 1000, workId});
             current = open(context, newRequest);
             check(awaitNode(SKIP).performAction(AccessibilityNodeInfo.ACTION_CLICK), "skip today's break");
             await(current::isFinishing, "skipping returns from the reminder");
@@ -155,11 +172,43 @@ public final class BreakSliderChecks {
         }
     }
 
+    private void checkCategorySwitch(Context context, JournalDao dao, long startedAt) {
+        Activity settings = instrumentation.startActivitySync(new Intent(context, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            String name = dao.category("work").name;
+            for (boolean enabled : new boolean[]{false, true}) {
+                check(awaitNode(name).performAction(AccessibilityNodeInfo.ACTION_CLICK), "open category settings");
+                AccessibilityNodeInfo toggle = awaitNode("Напоминать о перерыве");
+                check(toggle.isChecked() != enabled, "editor shows the persisted choice");
+                toggle.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
+                check(toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK), "toggle break reminders");
+                check(awaitNode("Сохранить").performAction(AccessibilityNodeInfo.ACTION_CLICK), "save category");
+                await(() -> dao.category("work").remindBreak == enabled && node("Напоминать о перерыве") == null,
+                        "category choice saved");
+                await(() -> {
+                    Notification timer = posted(context, "active_timers");
+                    return timer != null && timer.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN) == enabled
+                            && (enabled || timer.when == startedAt);
+                }, "ongoing timer follows the edited category");
+            }
+        } finally {
+            instrumentation.runOnMainSync(settings::finish);
+        }
+    }
+
     private Activity open(Context context, long id) {
         return instrumentation.startActivitySync(new Intent(context, BreakActivity.class)
                 .setData(Uri.parse("dayline://break/" + id))
                 .putExtra(Breaks.EXTRA_REQUEST_ID, id)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    }
+
+    private static Notification posted(Context context, String channel) {
+        for (var posted : context.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            if (channel.equals(posted.getNotification().getChannelId())) return posted.getNotification();
+        }
+        return null;
     }
 
     private static int snoozes(Journal journal, long from) {

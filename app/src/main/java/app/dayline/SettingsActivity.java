@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.*;
+import app.dayline.core.BreakRules;
 import java.util.*;
 import static app.dayline.Ui.*;
 
@@ -42,7 +43,9 @@ public final class SettingsActivity extends JournalActivity {
             add(body, threshold, 8);
             SeekBar slider = new SeekBar(this);
             slider.setContentDescription("Порог перерыва в минутах");
-            slider.setMin(90); slider.setMax(120); slider.setProgress(minutes);
+            slider.setMin(BreakRules.MIN_THRESHOLD);
+            slider.setMax(BreakRules.MAX_THRESHOLD);
+            slider.setProgress(minutes);
             add(body, slider, 8);
             slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -124,6 +127,24 @@ public final class SettingsActivity extends JournalActivity {
         role.setSelection(fresh ? 0 : Math.max(0, Arrays.asList(ROLES).indexOf(existing.role)));
         if (!fresh && Arrays.asList("sleep","break","work","move").contains(existing.type)) role.setEnabled(false);
         add(form, role, 4);
+        Switch remind = new Switch(this);
+        remind.setText("Напоминать о перерыве");
+        remind.setChecked(!fresh && existing.remindBreak);
+        add(form, remind, 12);
+        if (fresh) {
+            // Role supplies the initial choice until the user chooses their own value.
+            CompoundButton.OnCheckedChangeListener manualChoice = (button, checked) ->
+                    role.setOnItemSelectedListener(null);
+            remind.setOnCheckedChangeListener(manualChoice);
+            role.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> adapter, View view, int index, long id) {
+                    remind.setOnCheckedChangeListener(null);
+                    remind.setChecked(Category.defaultBreakReminder(ROLES[index]));
+                    remind.setOnCheckedChangeListener(manualChoice);
+                }
+                @Override public void onNothingSelected(AdapterView<?> adapter) {}
+            });
+        }
         AlertDialog dlg = new AlertDialog.Builder(this).setTitle(fresh ? "Новая категория" : existing.name).setView(scroll)
                 .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
         if (!fresh) dlg.setButton(AlertDialog.BUTTON_NEUTRAL, "Подкатегории", (dialog, which) -> startActivity(
@@ -143,6 +164,7 @@ public final class SettingsActivity extends JournalActivity {
             if (change.calendarTitle.isEmpty()) change.calendarTitle = label;
             change.color = Color.parseColor(hex);
             change.role = ROLES[role.getSelectedItemPosition()];
+            change.remindBreak = remind.isChecked();
             v.setEnabled(false);
             background(() -> {
                 Journal.get(this).dao().saveCategory(change);

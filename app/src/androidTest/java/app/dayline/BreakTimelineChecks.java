@@ -1,7 +1,6 @@
 package app.dayline;
 
 import android.content.Context;
-import app.dayline.core.BreakRules;
 import java.time.ZoneOffset;
 
 public final class BreakTimelineChecks {
@@ -17,75 +16,64 @@ public final class BreakTimelineChecks {
         String name = "break-timeline-test.db";
         context.deleteDatabase(name);
         try {
-            long requestId;
+            long resumedAt = START + 100 * MINUTE;
             long lastSwitch;
+            long requestId;
             Journal journal = Journal.open(context, name);
             try {
                 JournalDao dao = journal.dao();
+                check(dao.category("work").remindBreak && !dao.category("move").remindBreak,
+                        "fresh work is opted in and movement is opted out");
+
                 Entry imported = new Entry();
                 imported.type = "work";
                 imported.startTs = START - 240 * MINUTE;
                 imported.endTs = START - 30 * MINUTE;
-                long importedId = dao.insertEvent(imported);
-                check(dao.firstTrackedId() == 0, "imported rows have no tracking marker");
-
+                dao.insertEvent(imported);
                 start(dao, "work", START);
-                Breaks.Evaluation first = evaluate(journal, START);
-                check(dao.firstTrackedId() > importedId, "the first live start marks the boundary");
-                check(first.active().previouslyTrackedMillis() == 0, "exclude migrated work from active time");
-                check(first.state().triggerAt() == 0, "ignore elapsed time in migrated work");
-
+                check(status(journal, START).countdownUntil() == START + 90 * MINUTE,
+                        "closed history cannot consume the new allowance");
                 stop(dao, START + 89 * MINUTE);
-                check(evaluate(journal, START + 93 * MINUTE).current() == null, "idle has no running timer");
-                start(dao, "work", START + 94 * MINUTE);
-                stop(dao, START + 94 * MINUTE + 30_000);
-                long resumedAt = START + 100 * MINUTE;
+                check(status(journal, START + 93 * MINUTE).countdownUntil() == 0, "idle has no countdown");
+
                 start(dao, "work", resumedAt);
-                Breaks.Evaluation resumed = evaluate(journal, resumedAt);
-                check(resumed.active().previouslyTrackedMillis() == 89 * MINUTE + 30_000,
-                        "sum closed work intervals across both pauses");
-                check(resumed.current().start() == resumedAt, "the foreground timer keeps the current start");
-                long due = resumedAt + 30_000;
-                check(evaluate(journal, due - 1).state().triggerAt() == 0, "idle gaps do not count toward the threshold");
-                check(evaluate(journal, due).state().triggerAt() == due, "the last half minute reaches the threshold");
+                long due = resumedAt + 90 * MINUTE;
+                check(status(journal, resumedAt).countdownUntil() == due, "resumed work starts a full interval");
+                check(status(journal, due - 1).requestId() == 0, "no reminder one millisecond before due");
+                Breaks.Status reminder = status(journal, due);
+                requestId = reminder.requestId();
+                check(requestId > 0 && reminder.countdownUntil() == 0, "reminder is due at the boundary");
+                check(reminder.entryId() == dao.active().id, "the reminder leaves the original entry running");
 
-                switchTo(dao, "break", due);
-                check(evaluate(journal, due).state().triggerAt() == 0, "taking a break clears a due request");
-                stop(dao, due + MINUTE);
-                start(dao, "work", due + 2 * MINUTE);
-                Breaks.Evaluation afterBreak = evaluate(journal, due + 2 * MINUTE);
-                check(afterBreak.active().previouslyTrackedMillis() == 0, "a different category ends the carryover");
-                check(afterBreak.state().triggerAt() == 0, "work after a break starts without a request");
+                switchTo(dao, "move", due);
+                long late = due + 130 * MINUTE;
+                Breaks.Status disabled = status(journal, late);
+                check(disabled.requestId() == 0 && disabled.countdownUntil() == 0,
+                        "an opted-out category can run beyond the threshold");
+                Category move = dao.category("move");
+                move.remindBreak = true;
+                dao.saveCategory(move);
+                check(status(journal, late).requestId() > requestId, "enabling the running category uses its own start");
+                move.remindBreak = false;
+                dao.saveCategory(move);
+                check(status(journal, late).requestId() == 0, "disabling it withdraws the due request");
 
-                long metricStart = due + 3 * MINUTE;
-                stop(dao, metricStart);
-                int gaplessBefore = dao.metricCount(JournalMetric.GAPLESS_SWITCH, metricStart, Long.MAX_VALUE);
-                long nextStart = metricStart + 5 * MINUTE;
-                start(dao, "move", nextStart);
-                Breaks.Evaluation change = evaluate(journal, nextStart);
-                requestId = change.state().requestId();
-                check(change.state().triggerAt() == nextStart, "change of type after idle prompts at start");
-                check(dao.metricCount(JournalMetric.GAPLESS_SWITCH, metricStart, Long.MAX_VALUE) == gaplessBefore,
-                        "a paused change does not add a gapless metric");
-
-                lastSwitch = nextStart + MINUTE;
+                lastSwitch = late + MINUTE;
                 switchTo(dao, "work", lastSwitch);
-                check(dao.metricCount(JournalMetric.GAPLESS_SWITCH, metricStart, Long.MAX_VALUE) == gaplessBefore + 1,
-                        "a direct change adds one gapless metric");
+                Breaks.Status fresh = status(journal, lastSwitch);
+                check(fresh.requestId() == 0 && fresh.countdownUntil() == lastSwitch + 90 * MINUTE,
+                        "a direct switch has no prompt and computes the next threshold");
             } finally {
                 journal.close();
             }
             Journal reopened = Journal.open(context, name);
             try {
-                Breaks.Evaluation restored = evaluate(reopened, lastSwitch);
-                check(restored.state().requestId() == requestId, "reopening a v2 journal retains the existing request");
-                check(BreakRules.available(restored.state(), restored.active(), lastSwitch, ZoneOffset.UTC),
-                        "the persisted request remains due after reopening");
-                switchTo(reopened.dao(), "sleep", lastSwitch + MINUTE);
-                switchTo(reopened.dao(), "work", lastSwitch + 10 * MINUTE);
-                Breaks.Evaluation afterSleep = evaluate(reopened, lastSwitch + 10 * MINUTE);
-                check(afterSleep.state().triggerAt() == 0 && afterSleep.active().previouslyTrackedMillis() == 0,
-                        "sleep resets a request and carryover even between evaluations");
+                check(status(reopened, lastSwitch + 45 * MINUTE).countdownUntil() == lastSwitch + 90 * MINUTE,
+                        "reopening the journal retains the original deadline");
+                Breaks.Status due = status(reopened, lastSwitch + 90 * MINUTE);
+                check(due.requestId() > requestId, "late receiver delivers a new request for this entry");
+                switchTo(reopened.dao(), "sleep", lastSwitch + 91 * MINUTE);
+                check(status(reopened, lastSwitch + 250 * MINUTE).requestId() == 0, "sleep is opted out by default");
             } finally {
                 reopened.close();
             }
@@ -95,8 +83,8 @@ public final class BreakTimelineChecks {
         }
     }
 
-    private static Breaks.Evaluation evaluate(Journal journal, long now) {
-        return journal.runInTransaction(() -> Breaks.evaluate(journal, 90, now, ZoneOffset.UTC));
+    private static Breaks.Status status(Journal journal, long now) {
+        return journal.runInTransaction(() -> Breaks.evaluate(journal, 90, now, ZoneOffset.UTC).status());
     }
 
     private void start(JournalDao dao, String type, long time) {
