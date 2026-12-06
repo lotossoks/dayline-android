@@ -68,7 +68,9 @@
     <LinearLayout
         android:id="@+id/widget_first_row"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="0dp"
+        android:minHeight="48dp"
+        android:layout_weight="1"
         android:layout_marginTop="2dp"
         android:orientation="horizontal">
         <include android:id="@+id/widget_category_1" layout="@layout/widget_task" />
@@ -78,7 +80,9 @@
     <LinearLayout
         android:id="@+id/widget_second_row"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="0dp"
+        android:minHeight="48dp"
+        android:layout_weight="1"
         android:layout_marginTop="2dp"
         android:orientation="horizontal">
         <include android:id="@+id/widget_category_3" layout="@layout/widget_task" />
@@ -88,7 +92,9 @@
     <LinearLayout
         android:id="@+id/widget_third_row"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="0dp"
+        android:minHeight="48dp"
+        android:layout_weight="1"
         android:layout_marginTop="2dp"
         android:orientation="horizontal"
         android:visibility="gone">

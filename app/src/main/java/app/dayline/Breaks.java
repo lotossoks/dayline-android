@@ -56,11 +56,6 @@ public final class Breaks {
         refresh(context);
     }
 
-    public static void changed(Context context, Entry before, Entry after, long now) {
-        // Re-read the committed journal so rapid transitions and process death use the same path.
-        refresh(context);
-    }
-
     public static void refresh(Context context) {
         Context app = context.getApplicationContext();
         SERIAL.execute(() -> refreshSafely(app));
@@ -328,7 +323,9 @@ public final class Breaks {
                 .build();
         manager.notify(NOTICE_ID, notification);
         // Mark delivery after posting. If the process dies between them, the same notification ID is reused.
-        journal.runInTransaction(() -> save(journal.getOpenHelper().getWritableDatabase(),
-                BreakRules.markNotified(evaluation.state())));
+        journal.runInTransaction(() -> {
+            SupportSQLiteDatabase db = journal.getOpenHelper().getWritableDatabase();
+            if (load(db).equals(evaluation.state())) save(db, BreakRules.markNotified(evaluation.state()));
+        });
     }
 }

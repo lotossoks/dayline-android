@@ -17,7 +17,6 @@ import android.util.Log;
 import app.dayline.core.BreakRules.Activity;
 
 public final class TimerService extends Service {
-    public static final String CHANGED = "app.dayline.CHANGED";
     private static final String CHANNEL = "active_timers";
     private static final String STOP = "app.dayline.timer.STOP";
     private static final String ENTRY = "entry";
@@ -32,10 +31,6 @@ public final class TimerService extends Service {
     private Running shown;
 
     private record Running(long id, long start, String type, String label) {}
-
-    public static void sync(Context context) {
-        Breaks.refresh(context);
-    }
 
     static void update(Context context, Activity active, String label) {
         MAIN.post(() -> {

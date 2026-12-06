@@ -58,7 +58,19 @@ public final class BreakSliderChecks {
             instrumentation.runOnMainSync(stale::finish);
             check(snoozes(journal, from) == 0, "stale notification leaves the journal untouched");
 
-            Activity dismissed = open(context, requestId);
+            android.app.NotificationManager notifications = context.getSystemService(android.app.NotificationManager.class);
+            android.app.PendingIntent action = null;
+            for (var posted : notifications.getActiveNotifications()) {
+                if ("break_reminders".equals(posted.getNotification().getChannelId())) action = posted.getNotification().contentIntent;
+            }
+            check(action != null, "actual break notification with an opening action");
+            Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(BreakActivity.class.getName(), null, false);
+            Activity dismissed;
+            try {
+                action.send();
+                dismissed = instrumentation.waitForMonitorWithTimeout(monitor, 5000);
+                check(dismissed != null, "notification opens the reminder activity");
+            } finally { instrumentation.removeMonitor(monitor); }
             awaitNode(SLIDER);
             instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
             await(dismissed::isFinishing, "back dismisses the reminder screen");

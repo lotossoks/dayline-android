@@ -17,11 +17,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".BackupActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false" />
         <activity android:name=".DayTasksActivity" android:exported="false" />
         <activity android:name=".TopicActivity" android:exported="false" />
         <activity android:name=".BreakActivity" android:exported="false" />
-        <activity android:name=".WidgetConfigActivity" android:exported="true">
+        <activity android:name=".WidgetConfigActivity" android:exported="true"
+            android:taskAffinity="app.dayline.widgetconfig" android:excludeFromRecents="true">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" /></intent-filter>
         </activity>
         <receiver android:name=".TimerWidget" android:exported="false" android:label="@string/widget_name">

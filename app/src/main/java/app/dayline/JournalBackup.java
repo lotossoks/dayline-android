@@ -229,7 +229,7 @@ public final class JournalBackup {
         event.endTs = integer(row, "endTs");
         event.comment = optionalString(row, "comment");
         Object phase = row.get("phaseOne");
-        require(validId(event.id) && event.startTs > 0 && event.endTs > 0 && phase instanceof Boolean,
+        require(validId(event.id) && event.startTs > 0 && event.endTs >= event.startTs && phase instanceof Boolean,
                 "В копии повреждена запись истории.");
         event.phaseOne = (Boolean) phase;
         return event;

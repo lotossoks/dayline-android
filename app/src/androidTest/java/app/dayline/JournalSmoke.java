@@ -36,6 +36,16 @@ final class JournalSmoke {
             return n != null && n.isEnabled() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         }, "enabled control: " + label);
     }
+    private void enter(String hint, String value) {
+        await(() -> {
+            AccessibilityNodeInfo field = find(hint);
+            if (field == null) return false;
+            android.os.Bundle args = new android.os.Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
+            return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        }, "input " + hint);
+    }
+
     private void open() {
         test.startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
@@ -47,22 +57,40 @@ final class JournalSmoke {
         tap("Запустить Работа"); await(() -> active("work"), "work started from app");
         long workId = dao.active().id;
         await(() -> find("Остановить Работа") != null, "work shown");
+        tap("Добавить комментарий");
+        enter("Комментарий", "Разобрать почту");
+        tap("Сохранить");
+        await(() -> "Разобрать почту".equals(dao.entry(workId).comment), "current comment saved");
         tap("Запустить Перемещение"); await(() -> active("move"), "app switched to movement");
         if (!dao.entry(workId).endTs.equals(dao.active().startTs)) throw new AssertionError("non-contiguous switch");
         await(() -> find("Остановить Перемещение") != null, "movement shown");
         tap("Запустить Сон");
         await(() -> find("Задачи на завтра") != null, "offered Phase 1 draft");
         if (!dao.entry(workId).phaseOne || dao.pendingDraft().id != workId) throw new AssertionError("wrong closing entry");
-        AccessibilityNodeInfo input = find("По одной задаче на строку");
-        if (input == null) throw new AssertionError("daily task editor");
-        android.os.Bundle value = new android.os.Bundle();
-        value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Купить билет\nПозвонить");
-        if (!input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, value)) throw new AssertionError("edit draft");
+        enter("По одной задаче на строку", "Купить билет\nПозвонить");
         await(() -> dao.draft(workId).text.equals("Купить билет\nПозвонить"), "daily tasks saved offline");
-        tap("Назад");
+        // Intercept the real handoff at Instrumentation so a test cannot submit external notes.
+        IntentFilter send = new IntentFilter(Intent.ACTION_SEND);
+        try { send.addDataType("text/plain"); } catch (IntentFilter.MalformedMimeTypeException error) { throw new AssertionError(error); }
+        Instrumentation.ActivityMonitor keep = test.addMonitor(send, new Instrumentation.ActivityResult(android.app.Activity.RESULT_OK, null), true);
+        try {
+            tap("Передать в Google Keep");
+            await(() -> keep.getHits() == 1 && dao.draft(workId).state == 1, "daily list handed to Keep");
+        } finally { test.removeMonitor(keep); }
         tap("Остановить Сон"); await(() -> dao.active() == null, "stop from app");
         // Use the launcher's own pin dialog and its actual RemoteViews.
-        tap("Настройки"); tap("Добавить виджет на рабочий стол");
+        if (SyncWork.prefs(context).contains("docId")) throw new AssertionError("Use a disposable, unconfigured Docs fixture");
+        tap("Темы для психолога");
+        enter("Одна тема", "Обсудить режим сна");
+        tap("Добавить тему");
+        await(() -> dao.topics().stream().anyMatch(row -> row.text.equals("Обсудить режим сна")), "topic queued offline");
+        tap("Назад");
+        tap("Настройки");
+        tap("Добавить категорию");
+        enter("Название категории", "Чтение");
+        tap("Сохранить");
+        await(() -> dao.categories().stream().anyMatch(category -> category.name.equals("Чтение")), "custom category saved");
+        tap("Добавить виджет на рабочий стол");
         await(() -> find("Add to home screen") != null || find("Добавить на главный экран") != null, "launcher pin dialog");
         tap(find("Add to home screen") != null ? "Add to home screen" : "Добавить на главный экран");
         context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -71,5 +99,10 @@ final class JournalSmoke {
         AccessibilityNodeInfo root = test.getUiAutomation().getRootInActiveWindow();
         if (root == null || context.getPackageName().contentEquals(root.getPackageName())) throw new AssertionError("widget opened app");
         tap("Остановить Отдых"); await(() -> dao.active() == null, "launcher stops journal");
+        tap("Настроить занятия виджета");
+        tap("Чтение"); tap("Сохранить виджет");
+        tap("Запустить Чтение");
+        await(() -> dao.active() != null && "Чтение".equals(dao.category(dao.active().type).name), "custom widget choice");
+        tap("Остановить Чтение"); await(() -> dao.active() == null, "stop custom category");
     }
 }

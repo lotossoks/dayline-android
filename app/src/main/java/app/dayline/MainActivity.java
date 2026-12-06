@@ -45,8 +45,8 @@ public final class MainActivity extends Activity {
     private static final String TAG = "DaylineJournal";
     private static final int PAGE_SIZE = 30;
     private static final Locale RU = Locale.forLanguageTag("ru");
-    private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm", RU);
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm", RU);
+    private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm:ss", RU);
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss", RU);
     // Keep an accepted edit or tap ordered ahead of the replacement Activity's first read.
     private static final ExecutorService JOURNAL_WORK = Executors.newSingleThreadExecutor();
 

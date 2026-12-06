@@ -105,6 +105,7 @@ public abstract class JournalDao {
         next.type = type;
         next.startTs = now;
         long id = insertEvent(next);
+        if (firstTrackedId() == 0) log(JournalMetric.TRACKING_START, now, id);
         if (current != null) log(JournalMetric.GAPLESS_SWITCH, now, id);
 
         if (Category.BREAK.equals(target.role)) log(JournalMetric.BREAK_START, now, id);
@@ -156,6 +157,9 @@ public abstract class JournalDao {
     @Query("SELECT count(*) FROM metric WHERE kind = :kind AND ts >= :from AND ts < :until")
     public abstract int metricCount(String kind, long from, long until);
 
+    @Query("SELECT COALESCE((SELECT event_id FROM metric WHERE kind='tracking_start' ORDER BY id LIMIT 1), 0)")
+    public abstract long firstTrackedId();
+
     @Query("SELECT ts FROM metric WHERE kind = 'break_start' ORDER BY id DESC LIMIT 1")
     public abstract Long lastBreakStart();
 
@@ -163,8 +167,8 @@ public abstract class JournalDao {
     public long runningSinceBreak(long now) {
         Long lastBreak = lastBreakStart();
         if (lastBreak != null) return Math.max(0, now - lastBreak);
-        Entry current = active();
-        return current == null ? 0 : Math.max(0, now - current.startTs);
+        Entry first = entry(firstTrackedId());
+        return first == null ? 0 : Math.max(0, now - first.startTs);
     }
 
     public double phaseOneDayFraction(LocalDate from, LocalDate until, ZoneId zone) {

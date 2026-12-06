@@ -25,9 +25,7 @@ public final class DayTasksActivity extends JournalActivity {
             add(body, draft, 8);
             if (handedOff) {
                 add(body, label(this, "Список передан в Google Keep"), 12);
-                export = button(this, "Передать ещё раз", false, () -> new android.app.AlertDialog.Builder(this)
-                        .setMessage("Keep откроет новую заметку. Передать этот список повторно?")
-                        .setNegativeButton("Отмена", null).setPositiveButton("Передать", (d,w) -> share()).show());
+                export = button(this, "Передать ещё раз", false, this::confirmRepeat);
                 add(body, export, 8);
                 return;
             }
@@ -39,7 +37,7 @@ public final class DayTasksActivity extends JournalActivity {
                 }
                 @Override public void afterTextChanged(Editable s) {}
             });
-            export = button(this, "Передать в Google Keep", true, this::share);
+            export = button(this, "Передать в Google Keep", true, () -> share(false));
             add(body, export, 12);
         });
     }
@@ -50,15 +48,27 @@ public final class DayTasksActivity extends JournalActivity {
                 .putExtra(Intent.EXTRA_SUBJECT, title).putExtra(Intent.EXTRA_TEXT, text);
     }
 
-    private void share() {
+    private void confirmRepeat() {
+        new android.app.AlertDialog.Builder(this).setMessage("Keep откроет новую заметку. Передать этот список повторно?")
+                .setNegativeButton("Отмена", null).setPositiveButton("Передать", (d,w) -> share(true)).show();
+    }
+
+    private void share(boolean repeat) {
         String lines = draft.getText().toString().trim();
         if (lines.isEmpty()) { draft.setError("Введите хотя бы одну задачу"); return; }
         export.setEnabled(false);
         background(() -> {
             JournalDao dao = Journal.get(this).dao();
+            DayDraft saved = dao.draft(phaseId);
+            if (saved.state != 0 && !repeat) return null;
             dao.saveDraft(phaseId, lines);
             return dao.entry(phaseId);
         }, event -> {
+            if (event == null) {
+                export.setEnabled(true);
+                confirmRepeat();
+                return;
+            }
             String date = Instant.ofEpochMilli(event.endTs).atZone(ZoneId.systemDefault()).toLocalDate().toString();
             try {
                 startActivity(shareIntent(date, lines));

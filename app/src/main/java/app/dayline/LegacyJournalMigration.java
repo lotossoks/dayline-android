@@ -15,6 +15,10 @@ final class LegacyJournalMigration extends Migration {
 
     @Override public void migrate(@NonNull SupportSQLiteDatabase db) {
         long now = System.currentTimeMillis();
+        // One common boundary, including devices whose clock moved behind an open timer.
+        try (Cursor open = db.query("SELECT MAX(started) FROM sessions WHERE ended IS NULL")) {
+            if (open.moveToFirst() && !open.isNull(0)) now = Math.max(now, open.getLong(0));
+        }
         createTables(db);
         migrateCategories(db);
         db.execSQL("""

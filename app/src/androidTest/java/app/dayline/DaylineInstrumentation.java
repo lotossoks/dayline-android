@@ -13,7 +13,9 @@ public final class DaylineInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             int checks = JournalChecks.run(getTargetContext());
-            ExportChecks.run();
+            int breakChecks = BreakTimelineChecks.run(getTargetContext());
+            int backups = BackupChecks.run(getTargetContext());
+            ExportChecks.run(getTargetContext());
             if ("true".equals(options.getString("slider"))) BreakSliderChecks.run(this);
             if ("true".equals(options.getString("calendar"))) CalendarChecks.run(this);
             if ("true".equals(options.getString("smoke"))) {
@@ -21,7 +23,7 @@ public final class DaylineInstrumentation extends Instrumentation {
                 if ("true".equals(options.getString("calendar"))) CalendarChecks.withTestGoogleCalendar(this, smoke::run);
                 else smoke.run();
             }
-            result.putString("stream", "PASS: " + checks + " journal checks; exports passed. Slider=" + options.getString("slider", "false")
+            result.putString("stream", "PASS: " + checks + " journal checks, " + breakChecks + " break timeline checks, " + backups + " backup checks; exports passed. Slider=" + options.getString("slider", "false")
                     + " Calendar=" + options.getString("calendar", "false")
                     + " UI=" + options.getString("smoke") + "\n");
             finish(Activity.RESULT_OK, result);

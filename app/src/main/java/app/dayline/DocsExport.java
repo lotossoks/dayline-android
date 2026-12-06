@@ -1,6 +1,7 @@
 package app.dayline;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import com.google.android.gms.auth.api.identity.*;
 import com.google.android.gms.common.api.Scope;
@@ -54,12 +55,15 @@ final class DocsExport {
 
     /** An unacknowledged POST belongs to one document even if Android kills this process. */
     static boolean setDocument(Context c, String id) {
+        return setDocument(SyncWork.prefs(c), Journal.get(c).dao(), id);
+    }
+
+    static boolean setDocument(SharedPreferences prefs, JournalDao dao, String id) {
         synchronized (DESTINATION) {
-            var prefs = SyncWork.prefs(c);
             String active = prefs.getString("postingDoc", "");
             if (!active.isEmpty() && !active.equals(id)) {
                 String token = prefs.getString("postingTopic", "");
-                for (TopicRow row : Journal.get(c).dao().topics()) if (row.token.equals(token)) return false;
+                for (TopicRow row : dao.topics()) if (row.token.equals(token)) return false;
             }
             return prefs.edit().putString("docId", id).remove("status_DOCS").commit();
         }
@@ -87,27 +91,7 @@ final class DocsExport {
             throw new SyncWork.NeedsSetup("Подключите Google в разделе «Темы для психолога».");
         String token = grant.getAccessToken();
         try {
-            for (TopicRow row : rows) {
-                var prefs = SyncWork.prefs(c);
-                boolean unresolved = row.token.equals(prefs.getString("postingTopic", ""));
-                id = prefs.getString(unresolved ? "postingDoc" : "docId", "");
-                String url = "https://docs.googleapis.com/v1/documents/" + id;
-                JSONObject doc = request(url + "?fields=revisionId,namedRanges,body(content(startIndex,endIndex))", token, null);
-                if (!doc.has("revisionId")) throw new SyncWork.NeedsSetup("Для записи тем нужен доступ к документу на редактирование.");
-                JSONObject batch = appendRequest(doc, row.text, row.token);
-                if (batch != null) {
-                    synchronized (DESTINATION) {
-                        if (!unresolved && !id.equals(prefs.getString("docId", ""))) throw new IOException("Изменился документ");
-                        if (!prefs.edit().putString("postingDoc", id).putString("postingTopic", row.token).commit())
-                            throw new IOException("Не удалось сохранить назначение");
-                    }
-                    request(url + ":batchUpdate", token, batch);
-                }
-                synchronized (DESTINATION) {
-                    dao.removeTopic(row.id);
-                    prefs.edit().remove("postingDoc").remove("postingTopic").putLong("docsUpdated", System.currentTimeMillis()).commit();
-                }
-            }
+            deliver(dao, SyncWork.prefs(c), rows, (url, body) -> request(url, token, body));
         } catch (HttpFailure failure) {
             if (failure.code == 401) {
                 Tasks.await(auth.clearToken(ClearTokenRequest.builder().setToken(token).build()), 15, TimeUnit.SECONDS);
@@ -116,6 +100,59 @@ final class DocsExport {
                 throw new SyncWork.NeedsSetup("Проверьте доступ Google-аккаунта к документу и включение Google Docs API.");
             }
             throw failure;
+        }
+    }
+
+    static boolean tabContainsMarker(JSONArray tabs, String name) throws JSONException {
+        if (tabs == null) return false;
+        for (int i = 0; i < tabs.length(); i++) {
+            JSONObject tab = tabs.getJSONObject(i);
+            JSONObject content = tab.optJSONObject("documentTab");
+            JSONObject ranges = content == null ? null : content.optJSONObject("namedRanges");
+            if (ranges != null && ranges.has(name)) return true;
+            if (tabContainsMarker(tab.optJSONArray("childTabs"), name)) return true;
+        }
+        return false;
+    }
+
+    interface Transport {
+        JSONObject request(String url, JSONObject body) throws IOException, JSONException;
+    }
+
+    static void deliver(JournalDao dao, SharedPreferences prefs, List<TopicRow> rows, Transport transport) throws Exception {
+        for (TopicRow row : rows) {
+            boolean unresolved = row.token.equals(prefs.getString("postingTopic", ""));
+            String id = prefs.getString(unresolved ? "postingDoc" : "docId", "");
+            String url = "https://docs.googleapis.com/v1/documents/" + id;
+            JSONObject doc = transport.request(url + "?fields=revisionId,namedRanges,body(content(startIndex,endIndex))", null);
+            if (!doc.has("revisionId")) throw new SyncWork.NeedsSetup("Для записи тем нужен доступ к документу на редактирование.");
+            JSONObject batch = appendRequest(doc, row.text, row.token);
+            // An uncertain POST may have landed on a tab which the user subsequently moved.
+            if (unresolved && batch != null) {
+                JSONObject tabs = transport.request(url + "?includeTabsContent=true&fields=tabs(documentTab(namedRanges),childTabs)", null);
+                if (tabContainsMarker(tabs.optJSONArray("tabs"), "dayline_" + row.token)) batch = null;
+            }
+            if (batch != null) {
+                synchronized (DESTINATION) {
+                    if (!unresolved && !id.equals(prefs.getString("docId", ""))) throw new IOException("Изменился документ");
+                    if (!prefs.edit().putString("postingDoc", id).putString("postingTopic", row.token).commit())
+                        throw new IOException("Не удалось сохранить назначение");
+                }
+                try {
+                    transport.request(url + ":batchUpdate", batch);
+                } catch (HttpFailure refusal) {
+                    if (!unresolved && refusal.code >= 400 && refusal.code < 500 && refusal.code != 408) {
+                        synchronized (DESTINATION) {
+                            prefs.edit().remove("postingDoc").remove("postingTopic").commit();
+                        }
+                    }
+                    throw refusal;
+                }
+            }
+            synchronized (DESTINATION) {
+                dao.removeTopic(row.id);
+                prefs.edit().remove("postingDoc").remove("postingTopic").putLong("docsUpdated", System.currentTimeMillis()).commit();
+            }
         }
     }
 
@@ -146,7 +183,7 @@ final class DocsExport {
         } finally { conn.disconnect(); }
     }
 
-    private static final class HttpFailure extends IOException {
+    static final class HttpFailure extends IOException {
         final int code;
         HttpFailure(int code) { super("Docs HTTP " + code); this.code = code; }
     }

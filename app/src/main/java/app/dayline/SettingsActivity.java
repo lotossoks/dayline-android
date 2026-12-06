@@ -31,6 +31,7 @@ public final class SettingsActivity extends JournalActivity {
                 add(body, edit, 6);
             }
             add(body, button(this, "Добавить категорию", false, () -> edit(null)), 8);
+            add(body, button(this, "Резервная копия", false, () -> startActivity(new Intent(this, BackupActivity.class))), 8);
             add(body, button(this, "Добавить виджет на рабочий стол", false, this::pinWidget), 8);
             add(body, text(this, "Перерывы", 20, INK, true), 24);
             int minutes = Breaks.threshold(this);
