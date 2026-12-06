@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 2,
-    "identityHash": "8a2f73d8698eb5881e1c7ba7354cd4c9",
+    "identityHash": "634a3c3bc102a96f1971a81df15d75f8",
     "entities": [
       {
         "tableName": "category",
@@ -50,7 +50,7 @@
       },
       {
         "tableName": "event",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `type` TEXT NOT NULL, `start_ts` INTEGER NOT NULL, `end_ts` INTEGER, `comment` TEXT, `calendar_pending` INTEGER NOT NULL DEFAULT 0, `calendar_event_id` INTEGER, `phase_one` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`type`) REFERENCES `category`(`type`) ON UPDATE NO ACTION ON DELETE NO ACTION )",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `type` TEXT NOT NULL, `start_ts` INTEGER NOT NULL, `end_ts` INTEGER, `comment` TEXT, `calendar_pending` INTEGER NOT NULL DEFAULT 0, `calendar_event_id` INTEGER, `calendar_target` INTEGER, `calendar_account` TEXT, `phase_one` INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(`type`) REFERENCES `category`(`type`) ON UPDATE NO ACTION ON DELETE NO ACTION )",
         "fields": [
           {
             "fieldPath": "id",
@@ -93,6 +93,18 @@
             "fieldPath": "calendarEventId",
             "columnName": "calendar_event_id",
             "affinity": "INTEGER",
+            "notNull": false
+          },
+          {
+            "fieldPath": "calendarTarget",
+            "columnName": "calendar_target",
+            "affinity": "INTEGER",
+            "notNull": false
+          },
+          {
+            "fieldPath": "calendarAccount",
+            "columnName": "calendar_account",
+            "affinity": "TEXT",
             "notNull": false
           },
           {
@@ -364,7 +376,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '8a2f73d8698eb5881e1c7ba7354cd4c9')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '634a3c3bc102a96f1971a81df15d75f8')"
     ]
   }
 }

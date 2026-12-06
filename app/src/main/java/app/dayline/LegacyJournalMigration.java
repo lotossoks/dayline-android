@@ -74,6 +74,7 @@ final class LegacyJournalMigration extends Migration {
                     id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, type TEXT NOT NULL,
                     start_ts INTEGER NOT NULL, end_ts INTEGER, comment TEXT,
                     calendar_pending INTEGER NOT NULL DEFAULT 0, calendar_event_id INTEGER,
+                    calendar_target INTEGER, calendar_account TEXT,
                     phase_one INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (type) REFERENCES category (type) ON UPDATE NO ACTION ON DELETE NO ACTION
                 )

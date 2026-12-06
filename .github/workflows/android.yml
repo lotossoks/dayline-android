@@ -17,6 +17,8 @@ jobs:
           java-version: '17'
       - name: Core regression tests
         run: ./scripts/test-core.sh
+      - name: Break rule tests
+        run: ./scripts/test-breaks.sh
       - name: Android build and static checks
         run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
       - uses: actions/upload-artifact@v4

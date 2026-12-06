@@ -70,6 +70,8 @@ public final class MainActivity extends Activity {
     private LinearLayout header;
     private TextView more;
     private TextView elapsed;
+    private TextView reminderButton;
+    private long requestId;
     private HistoryAdapter history;
     private Entry active;
     private DayDraft pendingDraft;
@@ -101,10 +103,12 @@ public final class MainActivity extends Activity {
                 | (Build.VERSION.SDK_INT >= 27 ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
         makeLayout();
 
+        IntentFilter changes = new IntentFilter(Tracker.CHANGED);
+        changes.addAction(Breaks.CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, new IntentFilter(Tracker.CHANGED), Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(receiver, changes, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerLegacyUpdates();
+            registerLegacyUpdates(changes);
         }
         if (saved != null && saved.containsKey("commentId")) {
             showComment(saved.getLong("commentId"), saved.getString("commentActivity"),
@@ -115,13 +119,14 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
-    private void registerLegacyUpdates() {
-        registerReceiver(receiver, new IntentFilter(Tracker.CHANGED), "app.dayline.INTERNAL", null);
+    private void registerLegacyUpdates(IntentFilter changes) {
+        registerReceiver(receiver, changes, "app.dayline.INTERNAL", null);
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        Breaks.refresh(this);
         refresh();
         main.post(ticker);
     }
@@ -239,6 +244,16 @@ public final class MainActivity extends Activity {
         activityButtons.clear();
         add(header, activeCard(), 4);
         add(header, activityGrid(categories), 14);
+        reminderButton = button(this, "Время сделать перерыв", false, () -> startActivity(
+                new Intent(this, BreakActivity.class).putExtra(Breaks.EXTRA_REQUEST_ID, requestId)));
+        reminderButton.setVisibility(View.GONE);
+        add(header, reminderButton, 8);
+        TextView target = reminderButton;
+        Breaks.get(this, reminder -> {
+            if (!resumed || target != reminderButton) return;
+            requestId = reminder == null ? 0 : reminder.id;
+            target.setVisibility(reminder == null ? View.GONE : View.VISIBLE);
+        });
         if (draft != null) {
             add(header, button(this, "Незакрытые задачи на завтра", false, () -> openDraft(draft.id)), 12);
         }
@@ -398,6 +413,7 @@ public final class MainActivity extends Activity {
         JOURNAL_WORK.execute(() -> {
             try {
                 Journal.get(context).dao().comment(id, note);
+                SyncWork.calendar(context);
                 main.post(() -> {
                     if (isDestroyed() || isFinishing()) return;
                     editor.dismiss();

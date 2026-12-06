@@ -47,7 +47,7 @@ public final class BreakSliderChecks {
         // Pin a current reminder for this test even when an earlier scenario skipped the day.
         db.execSQL("INSERT OR REPLACE INTO break_reminder (singleton, request_id, trigger_at, "
                 + "snooze_count, snoozed_until, skipped_at, handled_entry, notified_due) "
-                + "VALUES (1, 2002, ?, 0, 0, 0, 0, 0)", new Object[]{System.currentTimeMillis() - 1});
+                + "VALUES (1, 2002, ?, 0, 0, 0, ?, 0)", new Object[]{System.currentTimeMillis() - 1, workId});
         long requestId = 2002;
         long from = System.currentTimeMillis();
         try {
@@ -124,7 +124,7 @@ public final class BreakSliderChecks {
             check(journal.dao().switchTo("work", breakEntry.id, resumed), "resume work after a break");
             long newRequest = requestId + 1;
             db.execSQL("UPDATE break_reminder SET request_id = ?, trigger_at = ?, snooze_count = 0, "
-                    + "snoozed_until = 0, skipped_at = 0 WHERE singleton = 1", new Object[]{newRequest, resumed});
+                    + "snoozed_until = 0, skipped_at = 0, handled_entry = ? WHERE singleton = 1", new Object[]{newRequest, resumed, journal.dao().active().id});
             current = open(context, newRequest);
             check(awaitNode(SKIP).performAction(AccessibilityNodeInfo.ACTION_CLICK), "skip today's break");
             await(current::isFinishing, "skipping returns from the reminder");

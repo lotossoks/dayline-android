@@ -1,0 +1,77 @@
+package app.dayline;
+
+import android.content.*;
+import android.os.Bundle;
+import android.text.*;
+import android.widget.*;
+import java.time.*;
+import static app.dayline.Ui.*;
+
+public final class DayTasksActivity extends JournalActivity {
+    private long phaseId;
+    private boolean handedOff;
+    private EditText draft;
+    private TextView export;
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        phaseId = getIntent().getLongExtra("phaseId", 0);
+        page("Задачи на завтра");
+        background(() -> Journal.get(this).dao().draft(phaseId), row -> {
+            if (row == null) { message("Запись закрытия дня недоступна"); finish(); return; }
+            handedOff = row.state != 0;
+            draft = input(this, "По одной задаче на строку", row.text, true);
+            draft.setEnabled(!handedOff);
+            add(body, draft, 8);
+            if (handedOff) {
+                add(body, label(this, "Список передан в Google Keep"), 12);
+                export = button(this, "Передать ещё раз", false, () -> new android.app.AlertDialog.Builder(this)
+                        .setMessage("Keep откроет новую заметку. Передать этот список повторно?")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Передать", (d,w) -> share()).show());
+                add(body, export, 8);
+                return;
+            }
+            draft.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    String value = s.toString();
+                    background(() -> { Journal.get(DayTasksActivity.this).dao().saveDraft(phaseId, value); return true; }, ok -> {});
+                }
+                @Override public void afterTextChanged(Editable s) {}
+            });
+            export = button(this, "Передать в Google Keep", true, this::share);
+            add(body, export, 12);
+        });
+    }
+
+    static Intent shareIntent(String date, String text) {
+        String title = "Задачи на завтра · " + date;
+        return new Intent(Intent.ACTION_SEND).setPackage("com.google.android.keep").setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, title).putExtra(Intent.EXTRA_TEXT, text);
+    }
+
+    private void share() {
+        String lines = draft.getText().toString().trim();
+        if (lines.isEmpty()) { draft.setError("Введите хотя бы одну задачу"); return; }
+        export.setEnabled(false);
+        background(() -> {
+            JournalDao dao = Journal.get(this).dao();
+            dao.saveDraft(phaseId, lines);
+            return dao.entry(phaseId);
+        }, event -> {
+            String date = Instant.ofEpochMilli(event.endTs).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+            try {
+                startActivity(shareIntent(date, lines));
+            } catch (ActivityNotFoundException e) {
+                export.setEnabled(true);
+                message("Установите Google Keep. Черновик сохранён.");
+                return;
+            }
+            handedOff = true;
+            draft.setEnabled(false);
+            // ACTION_SEND acknowledges handoff only. Keep controls saving its new note.
+            background(() -> { Journal.get(this).dao().finishDraft(phaseId); return true; },
+                    ok -> finish());
+        }, err -> { export.setEnabled(true); message("Не удалось прочитать черновик"); });
+    }
+}

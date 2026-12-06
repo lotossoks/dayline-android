@@ -18,5 +18,7 @@ public final class Entry {
     public String comment;
     @ColumnInfo(name = "calendar_pending", defaultValue = "0") public int calendarPending;
     @ColumnInfo(name = "calendar_event_id") public Long calendarEventId;
+    @ColumnInfo(name = "calendar_target") public Long calendarTarget;
+    @ColumnInfo(name = "calendar_account") public String calendarAccount;
     @ColumnInfo(name = "phase_one", defaultValue = "0") public boolean phaseOne;
 }

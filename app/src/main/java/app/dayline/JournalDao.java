@@ -127,6 +127,9 @@ public abstract class JournalDao {
     @Query("UPDATE event SET calendar_pending = 0, calendar_event_id = :calendarEventId WHERE id = :id")
     public abstract void calendarDone(long id, long calendarEventId);
 
+    @Query("UPDATE event SET calendar_target = :target, calendar_account = :account WHERE id = :id AND calendar_target IS NULL")
+    public abstract void bindCalendar(long id, long target, String account);
+
     /** Retain pending status when the comment changed during the provider write. */
     @Query("""
             UPDATE event
@@ -191,7 +194,7 @@ public abstract class JournalDao {
     @Query("UPDATE day_draft SET state = 1 WHERE id = :id AND state = 0")
     public abstract void finishDraft(long id);
 
-    @Insert
+    @Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
     public abstract long insertTopic(TopicRow row);
 
     @Query("SELECT * FROM topic ORDER BY id")
