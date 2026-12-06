@@ -12,9 +12,13 @@ public final class BreakRules {
 
     private BreakRules() {}
 
-    public record Activity(long id, long start, String type, String role) {}
+    public record Activity(long id, long start, String type, String role, long previouslyTrackedMillis) {
+        public Activity(long id, long start, String type, String role) {
+            this(id, start, type, role, 0);
+        }
+    }
 
-    public record GaplessSwitch(long entryId, long at) {}
+    public record TypeSwitch(long entryId, long at) {}
 
     public record State(long requestId, long triggerAt, int snoozeCount, long snoozedUntil,
                         long skippedAt, long handledEntry, long notifiedDue) {
@@ -40,13 +44,12 @@ public final class BreakRules {
         return Math.max(MIN_THRESHOLD, Math.min(MAX_THRESHOLD, minutes));
     }
 
-    public static boolean isGaplessSwitch(String previousType, String previousRole, long previousEnd,
-                                          Activity next) {
-        return next != null && previousEnd == next.start() && !next.type().equals(previousType)
+    public static boolean isTypeSwitch(String previousType, String previousRole, Activity next) {
+        return next != null && !next.type().equals(previousType)
                 && eligible(previousRole) && eligible(next.role());
     }
 
-    public static State reconcile(State state, Activity active, GaplessSwitch gapless, long latestResetId,
+    public static State reconcile(State state, Activity active, TypeSwitch typeSwitch, long latestResetId,
                                   int minutes, long now, ZoneId zone) {
         if (state.triggerAt() != 0 && (latestResetId > state.handledEntry()
                 || (active != null && !eligible(active.role())))) {
@@ -59,10 +62,10 @@ public final class BreakRules {
         }
 
         long switchedAt = 0;
-        if (gapless != null && gapless.entryId() > Math.max(state.handledEntry(), latestResetId)
-                && gapless.at() <= now) {
-            state = state.handle(gapless.entryId());
-            switchedAt = gapless.at();
+        if (typeSwitch != null && typeSwitch.entryId() > Math.max(state.handledEntry(), latestResetId)
+                && typeSwitch.at() <= now) {
+            state = state.handle(typeSwitch.entryId());
+            switchedAt = typeSwitch.at();
         }
         long handledEntry = Math.max(state.handledEntry(), latestResetId);
         if (active != null && active.start() <= now) handledEntry = Math.max(handledEntry, active.id());
@@ -123,7 +126,8 @@ public final class BreakRules {
     }
 
     private static long deadline(Activity active, int minutes) {
-        return active.start() + threshold(minutes) * MINUTE;
+        long remaining = Math.max(0, threshold(minutes) * MINUTE - active.previouslyTrackedMillis());
+        return active.start() + remaining;
     }
 
     private static boolean eligible(String role) {

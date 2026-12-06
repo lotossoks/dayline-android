@@ -1,6 +1,6 @@
 import app.dayline.core.BreakRules;
 import app.dayline.core.BreakRules.Activity;
-import app.dayline.core.BreakRules.GaplessSwitch;
+import app.dayline.core.BreakRules.TypeSwitch;
 import app.dayline.core.BreakRules.State;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -17,12 +17,14 @@ public final class BreakTest {
     public static void main(String[] args) {
         testsThresholdBoundaries();
         testsTypeBoundariesAndGaps();
+        testsSameTypeResumesBeforeThreshold();
+        testsTypeSwitchAfterIdle();
         testsSeriesSurvivesConsecutiveSwitches();
         testsIdleAndRestRestartTheContinuousTimer();
         testsLateAlarmAndRestartDeduplication();
         testsThreeSnoozes();
         testsSkipUntilLocalMidnight();
-        System.out.println("BreakTest: 7/7 passed");
+        System.out.println("BreakTest: 9/9 passed");
     }
 
     private static void testsThresholdBoundaries() {
@@ -41,24 +43,50 @@ public final class BreakTest {
 
     private static void testsTypeBoundariesAndGaps() {
         long at = STUDY.start();
-        check(BreakRules.isGaplessSwitch(WORK.type(), WORK.role(), at, STUDY), "different adjacent types");
-        check(!BreakRules.isGaplessSwitch(WORK.type(), WORK.role(), at - 1, STUDY), "one millisecond gap suppresses switch");
-        check(!BreakRules.isGaplessSwitch(STUDY.type(), WORK.role(), at, STUDY), "identical adjacent types");
-        check(!BreakRules.isGaplessSwitch(WORK.type(), WORK.role(), SLEEP.start(), SLEEP), "switch to sleep suppresses request");
-        check(!BreakRules.isGaplessSwitch(WORK.type(), WORK.role(), BREAK.start(), BREAK), "switch to a break suppresses request");
-        check(!BreakRules.isGaplessSwitch(BREAK.type(), BREAK.role(), at, STUDY), "switch after a break suppresses request");
-        check(!BreakRules.isGaplessSwitch(SLEEP.type(), SLEEP.role(), at, STUDY), "switch after sleep suppresses request");
-        check(BreakRules.isGaplessSwitch("Письмо", "work", at, new Activity(8, at, "Звонок", "work")), "type boundaries count within one role");
+        check(BreakRules.isTypeSwitch(WORK.type(), WORK.role(), STUDY), "different ordinary types");
+        check(!BreakRules.isTypeSwitch(STUDY.type(), WORK.role(), STUDY), "identical types");
+        check(!BreakRules.isTypeSwitch(WORK.type(), WORK.role(), SLEEP), "switch to sleep suppresses request");
+        check(!BreakRules.isTypeSwitch(WORK.type(), WORK.role(), BREAK), "switch to a break suppresses request");
+        check(!BreakRules.isTypeSwitch(BREAK.type(), BREAK.role(), STUDY), "switch after a break suppresses request");
+        check(!BreakRules.isTypeSwitch(SLEEP.type(), SLEEP.role(), STUDY), "switch after sleep suppresses request");
+        check(BreakRules.isTypeSwitch("Письмо", "work", new Activity(8, at, "Звонок", "work")), "type boundaries count within one role");
+    }
+
+    private static void testsSameTypeResumesBeforeThreshold() {
+        long stopped = START + 89 * MIN;
+        long resumed = START + 94 * MIN;
+        long due = START + 95 * MIN;
+        Activity restarted = new Activity(2, resumed, WORK.type(), WORK.role(), 89 * MIN);
+        State idle = evaluate(State.empty(), null, null, 0, 90, stopped + 4 * MIN);
+        equal(0, BreakRules.nextWake(idle, null, 90, stopped + 4 * MIN, MOSCOW), "idle never consumes the remaining minute");
+        State resumedState = evaluate(idle, restarted, null, 0, 90, resumed);
+        equal(due, BreakRules.nextWake(resumedState, restarted, 90, resumed, MOSCOW), "resumed work uses the remaining minute");
+        equal(0, evaluate(resumedState, restarted, null, 0, 90, due - 1).triggerAt(), "suspended time is excluded at the deadline boundary");
+        equal(due, evaluate(resumedState, restarted, null, 0, 90, due).triggerAt(), "one more active minute reaches 90");
+
+        Activity pastThreshold = new Activity(3, resumed, WORK.type(), WORK.role(), 121 * MIN);
+        State dueOnResume = evaluate(idle, pastThreshold, null, 0, 120, resumed);
+        equal(resumed, dueOnResume.triggerAt(), "resuming an already exhausted allowance is due immediately");
+    }
+
+    private static void testsTypeSwitchAfterIdle() {
+        long resumed = START + 31 * MIN;
+        Activity next = new Activity(2, resumed, STUDY.type(), STUDY.role());
+        TypeSwitch change = BreakRules.isTypeSwitch(WORK.type(), WORK.role(), next)
+                ? new TypeSwitch(next.id(), resumed) : null;
+        State state = evaluate(State.empty(), next, change, 0, 90, resumed);
+        equal(resumed, state.triggerAt(), "different types after idle create a request at the next start");
+        check(BreakRules.shouldNotify(state, next, resumed, MOSCOW), "the request is due on that start");
     }
 
     private static void testsSeriesSurvivesConsecutiveSwitches() {
         long first = STUDY.start();
-        State state = evaluate(State.empty(), STUDY, new GaplessSwitch(STUDY.id(), first), 0, 90, first);
+        State state = evaluate(State.empty(), STUDY, new TypeSwitch(STUDY.id(), first), 0, 90, first);
         equal(first, state.triggerAt(), "switch opens immediate request");
         state = BreakRules.snooze(state, STUDY, state.requestId(), first, MOSCOW);
         long second = first + 500;
         Activity newWork = new Activity(5, second, WORK.type(), WORK.role());
-        state = evaluate(state, newWork, new GaplessSwitch(newWork.id(), second), 0, 90, second);
+        state = evaluate(state, newWork, new TypeSwitch(newWork.id(), second), 0, 90, second);
         equal(1, state.requestId(), "one request survives switch");
         equal(1, state.snoozeCount(), "switch preserves count");
         equal(first + MIN, BreakRules.nextWake(state, newWork, 90, second, MOSCOW), "switch preserves snooze deadline");
@@ -66,11 +94,11 @@ public final class BreakTest {
         equal(0, afterBreak.triggerAt(), "taking a break clears current series");
         long third = BREAK.start() + MIN;
         Activity after = new Activity(7, third, WORK.type(), WORK.role());
-        afterBreak = evaluate(afterBreak, after, new GaplessSwitch(newWork.id(), second), BREAK.id(), 90, third);
+        afterBreak = evaluate(afterBreak, after, new TypeSwitch(newWork.id(), second), BREAK.id(), 90, third);
         equal(0, afterBreak.triggerAt(), "previous switches stay handled after a break");
         long nextSwitch = third + 2000;
         Activity other = new Activity(8, nextSwitch, STUDY.type(), STUDY.role());
-        State next = evaluate(afterBreak, other, new GaplessSwitch(other.id(), nextSwitch), BREAK.id(), 90, nextSwitch);
+        State next = evaluate(afterBreak, other, new TypeSwitch(other.id(), nextSwitch), BREAK.id(), 90, nextSwitch);
         equal(2, next.requestId(), "new series gets a new ID");
         equal(0, next.snoozeCount(), "new break resets snooze count");
     }
@@ -87,7 +115,7 @@ public final class BreakTest {
         Activity resumed = new Activity(8, now, WORK.type(), WORK.role());
         State fresh = evaluate(idle, resumed, null, 0, 90, now);
         equal(now + 90 * MIN, BreakRules.nextWake(fresh, resumed, 90, now, MOSCOW), "new active span starts after idle");
-        State latched = evaluate(State.empty(), STUDY, new GaplessSwitch(STUDY.id(), STUDY.start()), 0, 90, STUDY.start());
+        State latched = evaluate(State.empty(), STUDY, new TypeSwitch(STUDY.id(), STUDY.start()), 0, 90, STUDY.start());
         State paused = evaluate(BreakRules.markNotified(latched), null, null, 0, 90, now);
         equal(latched.requestId(), paused.requestId(), "idle preserves pending request");
         check(!BreakRules.available(paused, null, now, MOSCOW), "request hidden during idle");
@@ -112,13 +140,13 @@ public final class BreakTest {
         equal(0, recoveredAfterSleep.triggerAt(), "new activity can recover a sleep transition committed before restart");
         Activity rapidSwitch = new Activity(10, late, WORK.type(), WORK.role());
         State sameMillisecond = evaluate(recoveredAfterSleep, rapidSwitch,
-                new GaplessSwitch(10, late), 8, 90, late);
+                new TypeSwitch(10, late), 8, 90, late);
         equal(late, sameMillisecond.triggerAt(), "entry order allows a new switch in the same millisecond as a reset");
     }
 
     private static void testsThreeSnoozes() {
         long now = STUDY.start();
-        State state = evaluate(State.empty(), STUDY, new GaplessSwitch(STUDY.id(), now), 0, 90, now);
+        State state = evaluate(State.empty(), STUDY, new TypeSwitch(STUDY.id(), now), 0, 90, now);
         long requestId = state.requestId();
         for (int i = 1; i <= 3; i++) {
             state = BreakRules.snooze(BreakRules.markNotified(state), STUDY, requestId, now, MOSCOW);
@@ -140,7 +168,7 @@ public final class BreakTest {
         State skipped = BreakRules.skipToday(due, WORK, due.requestId(), now, MOSCOW);
         equal(midnight, BreakRules.nextWake(skipped, WORK, 90, now, MOSCOW), "midnight is local, three hours before UTC midnight");
         Activity switched = new Activity(5, now + MIN, STUDY.type(), STUDY.role());
-        State before = evaluate(skipped, switched, new GaplessSwitch(switched.id(), switched.start()), 0, 90, midnight - 1);
+        State before = evaluate(skipped, switched, new TypeSwitch(switched.id(), switched.start()), 0, 90, midnight - 1);
         check(!BreakRules.available(before, switched, midnight - 1, MOSCOW), "switch cannot override skip");
         State midnightAfterSwitch = evaluate(before, switched, null, 0, 90, midnight);
         equal(0, midnightAfterSwitch.triggerAt(), "skip ignores switches that occurred during the skipped day");
@@ -151,9 +179,9 @@ public final class BreakTest {
         equal(dstMidnight, BreakRules.nextMidnight(dstSkip, ZoneId.of("America/New_York")), "short DST day uses calendar midnight");
     }
 
-    private static State evaluate(State state, Activity active, GaplessSwitch gapless, long latestResetId,
+    private static State evaluate(State state, Activity active, TypeSwitch typeSwitch, long latestResetId,
                                   int minutes, long now) {
-        return BreakRules.reconcile(state, active, gapless, latestResetId, minutes, now, MOSCOW);
+        return BreakRules.reconcile(state, active, typeSwitch, latestResetId, minutes, now, MOSCOW);
     }
 
     private static void equal(long expected, long actual, String message) {
