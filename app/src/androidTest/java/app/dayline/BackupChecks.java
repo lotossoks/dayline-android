@@ -1,0 +1,153 @@
+package app.dayline;
+
+import android.content.Context;
+import android.database.Cursor;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class BackupChecks {
+    private int checks;
+
+    public static int run(Context context) throws Exception {
+        BackupChecks test = new BackupChecks();
+        test.roundTrip(context);
+        test.legacy(context);
+        return test.checks;
+    }
+
+    private void roundTrip(Context context) throws Exception {
+        String sourceName = "backup-source-test.db";
+        String targetName = "backup-target-test.db";
+        context.deleteDatabase(sourceName);
+        context.deleteDatabase(targetName);
+        Journal source = Journal.open(context, sourceName);
+        Journal target = Journal.open(context, targetName);
+        try {
+            long now = System.currentTimeMillis();
+            JournalDao from = source.dao();
+            Category custom = new Category();
+            custom.type = "seminar";
+            custom.name = "Семинар";
+            custom.role = Category.STUDY;
+            custom.color = 0xff225588;
+            custom.calendarTitle = "Учёба";
+            from.saveCategory(custom);
+            from.switchTo(custom.type, 0, now - 60_000);
+            long work = from.active().id;
+            from.comment(work, "Первая строка\nВторая строка");
+            from.log(JournalMetric.SNOOZE, now - 45_000, work);
+            from.switchTo("sleep", work, now - 30_000);
+            from.saveDraft(work, "Незаконченная задача");
+            from.calendarDone(work, 77);
+            TopicRow excluded = new TopicRow();
+            excluded.token = "source-token";
+            excluded.text = "Приватная тема из исходной базы";
+            from.insertTopic(excluded);
+            long sleep = from.active().id;
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            JournalBackup.write(source, out, now);
+            check(from.active().id == sleep, "snapshot leaves live timer active");
+            byte[] copy = out.toByteArray();
+            String json = out.toString(StandardCharsets.UTF_8.name());
+            check(!json.contains(excluded.text) && !json.contains(excluded.token) && !json.contains("calendarEventId"),
+                    "file excludes private topics and provider identifiers");
+
+            JournalDao into = target.dao();
+            into.switchTo("move", 0, now - 1000);
+            target.getOpenHelper().getWritableDatabase().execSQL(
+                    "INSERT INTO break_reminder VALUES (1, 21, 0, 0, 0, 1, 0, 1)");
+            TopicRow keep = new TopicRow();
+            keep.token = "target-token";
+            keep.text = "Приватная тема устройства";
+            long topicId = into.insertTopic(keep);
+
+            JSONObject broken = new JSONObject(json);
+            JSONArray entries = broken.getJSONArray("events");
+            entries.put(entries.get(0));
+            rejects(() -> JournalBackup.read(context, bytes(broken.toString()), now));
+            check("move".equals(into.active().type), "malformed copy leaves current data intact");
+
+            JournalBackup.Snapshot snapshot = JournalBackup.read(context, new ByteArrayInputStream(copy), now);
+            target.getOpenHelper().getWritableDatabase().execSQL("""
+                    CREATE TRIGGER reject_backup BEFORE INSERT ON event
+                    BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END
+                    """);
+            rejects(() -> JournalBackup.restore(target, snapshot));
+            check("move".equals(into.active().type), "failed transaction rolls back replacement");
+            target.getOpenHelper().getWritableDatabase().execSQL("DROP TRIGGER reject_backup");
+            JournalBackup.restore(target, snapshot);
+
+            check(into.active() == null && into.entry(sleep).endTs == now, "backup caps running timer at snapshot time");
+            check(into.entry(work).phaseOne && from.entry(work).comment.equals(into.entry(work).comment),
+                    "history, phase flag and comment round-trip");
+            check("Учёба".equals(into.category(custom.type).calendarTitle), "category round-trips");
+            check("Незаконченная задача".equals(into.pendingDraft().text), "draft restored");
+            check(into.metricCount(JournalMetric.SNOOZE, now - 60_000, now) == 1, "raw metric restored");
+            check(into.pendingCalendar().isEmpty() && into.entry(work).calendarEventId == null,
+                    "restored entries remain local");
+            check(into.topics().size() == 1 && into.topics().get(0).id == topicId,
+                    "target private queue survives replacement");
+            try (Cursor reminders = target.getOpenHelper().getReadableDatabase().query("SELECT * FROM break_reminder")) {
+                check(!reminders.moveToFirst(), "clear reminder state from previous journal");
+            }
+        } finally {
+            source.close();
+            target.close();
+            context.deleteDatabase(sourceName);
+            context.deleteDatabase(targetName);
+        }
+    }
+
+    private void legacy(Context context) throws Exception {
+        String sourceName = "backup-v1-source-test.db";
+        String targetName = "backup-v1-target-test.db";
+        context.deleteDatabase(sourceName);
+        context.deleteDatabase(targetName);
+        Store old = new Store(context, sourceName);
+        Journal target = Journal.open(context, targetName);
+        try {
+            long now = System.currentTimeMillis();
+            long task = old.saveTask(0, 1, "Отчёт", "Проверить итог");
+            old.toggle(task, now - 1_000);
+            String file = old.backup(now);
+            JournalBackup.restore(target, JournalBackup.read(context, bytes(file), now));
+            Entry work = target.dao().recent(1).get(0);
+            check("work".equals(work.type) && "Отчёт\nПроверить итог".equals(work.comment),
+                    "use the same legacy migration for groups, titles and descriptions");
+            check(work.endTs == now && target.dao().active() == null && target.dao().pendingCalendar().isEmpty(),
+                    "legacy backup keeps interval and stays local");
+        } finally {
+            old.close();
+            target.close();
+            context.deleteDatabase(sourceName);
+            context.deleteDatabase(targetName);
+        }
+    }
+
+    private static ByteArrayInputStream bytes(String text) {
+        return new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void rejects(CheckedRunnable action) throws Exception {
+        try {
+            action.run();
+        } catch (Exception expected) {
+            checks++;
+            return;
+        }
+        throw new AssertionError("restore accepted invalid data");
+    }
+
+    private void check(boolean passed, String label) {
+        checks++;
+        if (!passed) throw new AssertionError(label);
+    }
+
+    private interface CheckedRunnable {
+        void run() throws Exception;
+    }
+}

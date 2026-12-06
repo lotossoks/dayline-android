@@ -1,0 +1,323 @@
+package app.dayline;
+
+import android.content.Context;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import android.util.JsonWriter;
+import androidx.sqlite.db.SupportSQLiteDatabase;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+public final class JournalBackup {
+    private static final String FORMAT = "dayline";
+    private static final int VERSION = 2;
+    private static final List<String> ROLES = Arrays.asList(Category.WORK, Category.STUDY, Category.SLEEP,
+            Category.BREAK, Category.OTHER);
+
+    private JournalBackup() {}
+
+    public static final class Snapshot {
+        private final List<Category> categories;
+        private final List<Entry> events;
+        private final List<JournalMetric> metrics;
+        private final List<DayDraft> drafts;
+
+        private Snapshot(List<Category> categories, List<Entry> events, List<JournalMetric> metrics,
+                         List<DayDraft> drafts) {
+            this.categories = categories;
+            this.events = events;
+            this.metrics = metrics;
+            this.drafts = drafts;
+        }
+    }
+
+    private static Snapshot capture(Journal journal) {
+        return journal.runInTransaction(() -> {
+            JournalDao dao = journal.dao();
+            return new Snapshot(dao.categories(), dao.recent(-1), dao.backupMetrics(), dao.backupDrafts());
+        });
+    }
+
+    public static void write(Journal journal, OutputStream output, long now) throws IOException {
+        Snapshot data = capture(journal);
+        JsonWriter json = new JsonWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8));
+        json.beginObject();
+        json.name("format").value(FORMAT);
+        json.name("version").value(VERSION);
+        json.name("exportedAt").value(now);
+        json.name("categories").beginArray();
+        for (Category category : data.categories) {
+            json.beginObject()
+                    .name("type").value(category.type)
+                    .name("name").value(category.name)
+                    .name("role").value(category.role)
+                    .name("color").value(category.color)
+                    .name("calendarTitle").value(category.calendarTitle)
+                    .endObject();
+        }
+        json.endArray();
+        json.name("events").beginArray();
+        for (Entry event : data.events) {
+            long end = event.endTs == null ? Math.max(event.startTs, now) : event.endTs;
+            json.beginObject()
+                    .name("id").value(event.id)
+                    .name("type").value(event.type)
+                    .name("startTs").value(event.startTs)
+                    .name("endTs").value(end)
+                    .name("comment").value(event.comment)
+                    .name("phaseOne").value(event.phaseOne)
+                    .endObject();
+        }
+        json.endArray();
+        json.name("metrics").beginArray();
+        for (JournalMetric metric : data.metrics) {
+            json.beginObject()
+                    .name("id").value(metric.id)
+                    .name("kind").value(metric.kind)
+                    .name("ts").value(metric.ts)
+                    .name("eventId").value(metric.eventId)
+                    .endObject();
+        }
+        json.endArray();
+        json.name("drafts").beginArray();
+        for (DayDraft draft : data.drafts) {
+            json.beginObject()
+                    .name("id").value(draft.id)
+                    .name("text").value(draft.text)
+                    .name("state").value(draft.state)
+                    .endObject();
+        }
+        json.endArray();
+        json.endObject();
+        json.flush();
+    }
+
+    /** Read and validate a document before opening the destination transaction. */
+    public static Snapshot read(Context context, InputStream input, long now) throws IOException, JSONException {
+        JsonReader json = new JsonReader(new InputStreamReader(input, StandardCharsets.UTF_8.newDecoder()));
+        String format = null;
+        long version = 0;
+        long exportedAt = 0;
+        List<Category> categories = null;
+        List<Entry> events = null;
+        List<JournalMetric> metrics = null;
+        List<DayDraft> drafts = null;
+        JSONObject legacyRows = new JSONObject();
+        Set<String> fields = new HashSet<>();
+
+        json.beginObject();
+        while (json.hasNext()) {
+            String name = json.nextName();
+            require(fields.add(name), "В копии повторяется раздел.");
+            switch (name) {
+                case "format" -> format = json.nextString();
+                case "version" -> version = readInteger(json);
+                case "exportedAt" -> exportedAt = readInteger(json);
+                case "categories" -> categories = readRows(json, JournalBackup::category);
+                case "events" -> events = readRows(json, JournalBackup::event);
+                case "metrics" -> metrics = readRows(json, JournalBackup::metric);
+                case "drafts" -> drafts = readRows(json, JournalBackup::draft);
+                case "groups", "tasks", "sessions" -> legacyRows.put(name,
+                        new JSONArray(readRows(json, row -> row)));
+                default -> json.skipValue();
+            }
+        }
+        json.endObject();
+        require(json.peek() == JsonToken.END_DOCUMENT && FORMAT.equals(format), "Это не копия Dayline.");
+
+        if (version == 1) {
+            legacyRows.put("format", format).put("version", version);
+            return legacy(context, legacyRows.toString(), Math.max(now, exportedAt));
+        }
+        require(version == VERSION, "Неподдерживаемая версия копии Dayline.");
+        require(categories != null && events != null && metrics != null && drafts != null,
+                "В копии отсутствует обязательный раздел.");
+        Snapshot snapshot = new Snapshot(categories, events, metrics, drafts);
+        validateReferences(snapshot);
+        return snapshot;
+    }
+
+    @FunctionalInterface
+    private interface ParseRow<T> { T parse(JSONObject row) throws JSONException; }
+
+    private static <T> List<T> readRows(JsonReader json, ParseRow<T> parser) throws IOException, JSONException {
+        List<T> result = new ArrayList<>();
+        json.beginArray();
+        while (json.hasNext()) {
+            JSONObject row = new JSONObject();
+            json.beginObject();
+            while (json.hasNext()) {
+                String name = json.nextName();
+                require(!row.has(name), "В копии повторяется поле.");
+                switch (json.peek()) {
+                    case STRING -> row.put(name, json.nextString());
+                    case NUMBER -> row.put(name, readInteger(json));
+                    case BOOLEAN -> row.put(name, json.nextBoolean());
+                    case NULL -> { json.nextNull(); row.put(name, JSONObject.NULL); }
+                    default -> throw new JSONException("В копии повреждено поле.");
+                }
+            }
+            json.endObject();
+            result.add(parser.parse(row));
+        }
+        json.endArray();
+        return result;
+    }
+
+    private static long readInteger(JsonReader json) throws IOException, JSONException {
+        require(json.peek() == JsonToken.NUMBER, "В копии ожидается целое число.");
+        try {
+            return Long.parseLong(json.nextString());
+        } catch (NumberFormatException invalid) {
+            throw new JSONException("В копии ожидается целое число.");
+        }
+    }
+
+    private static Snapshot legacy(Context context, String text, long now) throws JSONException {
+        String name = "legacy-backup-" + UUID.randomUUID() + ".db";
+        try {
+            Store old = new Store(context, name);
+            try {
+                old.restore(text, now);
+            } finally {
+                old.close();
+            }
+            Journal migrated = Journal.open(context, name);
+            try {
+                return capture(migrated);
+            } finally {
+                migrated.close();
+            }
+        } finally {
+            context.deleteDatabase(name);
+        }
+    }
+
+    private static Category category(JSONObject row) throws JSONException {
+        Category category = new Category();
+        category.type = string(row, "type");
+        category.name = string(row, "name");
+        category.role = string(row, "role");
+        long color = integer(row, "color");
+        require(!category.type.trim().isEmpty() && !category.name.trim().isEmpty() && ROLES.contains(category.role)
+                && color >= Integer.MIN_VALUE && color <= Integer.MAX_VALUE, "В копии повреждена категория.");
+        category.color = (int) color;
+        category.calendarTitle = optionalString(row, "calendarTitle");
+        return category;
+    }
+
+    private static Entry event(JSONObject row) throws JSONException {
+        Entry event = new Entry();
+        event.id = integer(row, "id");
+        event.type = string(row, "type");
+        event.startTs = integer(row, "startTs");
+        event.endTs = integer(row, "endTs");
+        event.comment = optionalString(row, "comment");
+        Object phase = row.get("phaseOne");
+        require(validId(event.id) && event.startTs > 0 && event.endTs > 0 && phase instanceof Boolean,
+                "В копии повреждена запись истории.");
+        event.phaseOne = (Boolean) phase;
+        return event;
+    }
+
+    private static JournalMetric metric(JSONObject row) throws JSONException {
+        JournalMetric metric = new JournalMetric();
+        metric.id = integer(row, "id");
+        metric.kind = string(row, "kind");
+        metric.ts = integer(row, "ts");
+        metric.eventId = integer(row, "eventId");
+        require(validId(metric.id) && !metric.kind.trim().isEmpty() && metric.ts > 0,
+                "В копии повреждена метрика.");
+        return metric;
+    }
+
+    private static DayDraft draft(JSONObject row) throws JSONException {
+        DayDraft draft = new DayDraft();
+        draft.id = integer(row, "id");
+        draft.text = string(row, "text");
+        long state = integer(row, "state");
+        require(state == 0 || state == 1, "В копии повреждён черновик.");
+        draft.state = (int) state;
+        return draft;
+    }
+
+    private static void validateReferences(Snapshot snapshot) throws JSONException {
+        Set<String> types = new HashSet<>();
+        Map<Long, Entry> events = new HashMap<>();
+        Set<Long> metrics = new HashSet<>();
+        Set<Long> drafts = new HashSet<>();
+
+        require(!snapshot.categories.isEmpty(), "В копии нет категорий.");
+        for (Category category : snapshot.categories) {
+            require(types.add(category.type), "В копии повторяется категория.");
+        }
+        for (Entry event : snapshot.events) {
+            require(types.contains(event.type) && events.put(event.id, event) == null,
+                    "В копии повреждена запись истории.");
+        }
+        for (JournalMetric metric : snapshot.metrics) {
+            require((metric.eventId == 0 || events.containsKey(metric.eventId)) && metrics.add(metric.id),
+                    "В копии повреждена метрика.");
+        }
+        for (DayDraft draft : snapshot.drafts) {
+            Entry event = events.get(draft.id);
+            require(event != null && event.phaseOne && drafts.add(draft.id), "В копии повреждён черновик.");
+        }
+    }
+
+    private static long integer(JSONObject row, String name) throws JSONException {
+        Object value = row.get(name);
+        require(value instanceof Integer || value instanceof Long, "В копии ожидается целое число.");
+        return ((Number) value).longValue();
+    }
+
+    private static String string(JSONObject row, String name) throws JSONException {
+        Object value = row.get(name);
+        require(value instanceof String, "В копии ожидается текст.");
+        return (String) value;
+    }
+
+    private static String optionalString(JSONObject row, String name) throws JSONException {
+        return row.isNull(name) ? null : string(row, name);
+    }
+
+    private static boolean validId(long id) {
+        return id > 0 && id < Long.MAX_VALUE;
+    }
+
+    private static void require(boolean valid, String message) throws JSONException {
+        if (!valid) throw new JSONException(message);
+    }
+
+    public static void restore(Journal journal, Snapshot snapshot) {
+        journal.runInTransaction(() -> {
+            SupportSQLiteDatabase db = journal.getOpenHelper().getWritableDatabase();
+            db.execSQL("DELETE FROM day_draft");
+            db.execSQL("DELETE FROM metric");
+            db.execSQL("DELETE FROM break_reminder");
+            db.execSQL("DELETE FROM event");
+            db.execSQL("DELETE FROM category");
+
+            JournalDao dao = journal.dao();
+            dao.restoreCategories(snapshot.categories);
+            dao.restoreEvents(snapshot.events);
+            dao.restoreMetrics(snapshot.metrics);
+            dao.restoreDrafts(snapshot.drafts);
+        });
+    }
+}
