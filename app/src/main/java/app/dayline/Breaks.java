@@ -20,7 +20,6 @@ import androidx.sqlite.db.SupportSQLiteDatabase;
 import app.dayline.core.BreakRules;
 import app.dayline.core.BreakRules.Activity;
 import app.dayline.core.BreakRules.State;
-import app.dayline.core.BreakRules.TypeSwitch;
 import java.time.ZoneId;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,7 +40,7 @@ public final class Breaks {
     // Accessed only by SERIAL. The epoch deadline lives in Room, independent of this handler.
     private static long armedAt = -1;
     private static Runnable inProcessWake;
-    private static long availableRequestId;
+    private static Status lastStatus = Status.idle();
 
     private Breaks() {}
 
@@ -101,6 +100,19 @@ public final class Breaks {
         }
     }
 
+    public record Status(long entryId, long countdownUntil, long requestId) {
+        private static Status idle() { return new Status(0, 0, 0); }
+    }
+
+    public static void getStatus(Context context, Consumer<Status> result) {
+        Context app = context.getApplicationContext();
+        SERIAL.execute(() -> {
+            Evaluation evaluation = refreshSafely(app);
+            Status status = evaluation == null ? Status.idle() : evaluation.status();
+            MAIN.post(() -> result.accept(status));
+        });
+    }
+
     public static void get(Context context, Consumer<Reminder> result) {
         Context app = context.getApplicationContext();
         SERIAL.execute(() -> {
@@ -150,16 +162,7 @@ public final class Breaks {
         SERIAL.execute(() -> {
             boolean wasChanged = false;
             try {
-                Journal journal = Journal.get(app);
-                Evaluation evaluation = journal.runInTransaction(() -> evaluate(app, journal));
-                if (evaluation.state().requestId() == requestId && evaluation.available()) {
-                    for (Category category : journal.dao().categories()) {
-                        if (Category.BREAK.equals(category.role)) {
-                            wasChanged = Tracker.switchTo(app, category.type, evaluation.active().id(), evaluation.now());
-                            break;
-                        }
-                    }
-                }
+                wasChanged = startBreak(app, Journal.get(app), requestId);
             } catch (RuntimeException error) {
                 Log.e("DaylineBreaks", "Unable to start a break", error);
             }
@@ -169,10 +172,34 @@ public final class Breaks {
         });
     }
 
-    record Evaluation(State state, Activity current, Activity active, String label, int threshold,
+    private static boolean startBreak(Context context, Journal journal, long requestId) {
+        Evaluation evaluation = journal.runInTransaction(() -> evaluate(context, journal));
+        if (!evaluation.available() || evaluation.state().requestId() != requestId) return false;
+        for (Category category : journal.dao().categories()) {
+            if (!Category.BREAK.equals(category.role)) continue;
+            if (!category.type.equals(evaluation.active().type())) {
+                return Tracker.switchTo(context, category.type, evaluation.active().id(), evaluation.now());
+            }
+            // If the opted-in break is already running, acknowledge it without stopping its timer.
+            return journal.runInTransaction(() -> {
+                Evaluation latest = evaluate(context, journal);
+                if (!latest.available() || latest.state().requestId() != requestId) return false;
+                save(journal.getOpenHelper().getWritableDatabase(), BreakRules.taken(latest.state()));
+                return true;
+            });
+        }
+        return false;
+    }
+
+    record Evaluation(State state, Activity active, String label, int threshold,
                       long now, ZoneId zone) {
         private boolean available() {
             return BreakRules.available(state, active, now, zone);
+        }
+
+        Status status() {
+            long deadline = BreakRules.countdownUntil(state, active, threshold, now, zone);
+            return new Status(active == null ? 0 : active.id(), deadline, available() ? state.requestId() : 0);
         }
     }
 
@@ -182,10 +209,10 @@ public final class Breaks {
             Evaluation evaluation = journal.runInTransaction(() -> evaluate(context, journal));
             arm(context, BreakRules.nextWake(evaluation.state(), evaluation.active(),
                     evaluation.threshold(), evaluation.now(), evaluation.zone()));
-            TimerService.update(context, evaluation.current(), evaluation.label());
-            long requestId = evaluation.available() ? evaluation.state().requestId() : 0;
-            if (requestId != availableRequestId) {
-                availableRequestId = requestId;
+            Status status = evaluation.status();
+            TimerService.update(context, evaluation.active(), evaluation.label(), status);
+            if (!status.equals(lastStatus)) {
+                lastStatus = status;
                 context.sendBroadcast(new Intent(CHANGED).setPackage(context.getPackageName()), "app.dayline.INTERNAL");
             }
             updateNotification(context, journal, evaluation);
@@ -200,64 +227,22 @@ public final class Breaks {
         return evaluate(journal, threshold(context), System.currentTimeMillis(), ZoneId.systemDefault());
     }
 
-    /** Run inside a Room transaction so history and the reminder cursor advance together. */
+    /** Read the current entry and update its reminder in a single transaction. */
     static Evaluation evaluate(Journal journal, int threshold, long now, ZoneId zone) {
         JournalDao dao = journal.dao();
         SupportSQLiteDatabase db = journal.getOpenHelper().getWritableDatabase();
-        State state = load(db);
-        long firstTrackedId = dao.firstTrackedId();
         Entry entry = dao.active();
         Category category = entry == null ? null : dao.category(entry.type);
-        boolean tracked = entry != null && firstTrackedId > 0 && entry.id >= firstTrackedId;
-        long priorMillis = tracked ? previouslyTrackedMillis(db, entry, firstTrackedId) : 0;
-        Activity current = entry == null ? null : new Activity(entry.id, entry.startTs, entry.type,
-                category == null ? Category.OTHER : category.role, priorMillis);
-        Activity active = tracked ? current : null;
-        String label = category == null ? (current == null ? "" : current.type()) : category.name;
-        boolean needsHistory = firstTrackedId > 0 && dao.latestEventId() > state.handledEntry();
-        long latestResetId = needsHistory ? latestResetId(db, firstTrackedId, state.handledEntry()) : 0;
-        TypeSwitch typeSwitch = needsHistory
-                ? latestTypeSwitch(db, firstTrackedId, Math.max(state.handledEntry(), latestResetId), now) : null;
-        State next = BreakRules.reconcile(state, active, typeSwitch, latestResetId, threshold, now, zone);
+        Activity active = entry == null ? null : new Activity(entry.id, entry.startTs, entry.type,
+                category != null && category.remindBreak);
+        String label = category == null ? (entry == null ? "" : entry.type) : category.name;
+        if (entry != null && entry.subcategoryName != null && !entry.subcategoryName.isEmpty()) {
+            label += " · " + entry.subcategoryName;
+        }
+        State state = load(db);
+        State next = BreakRules.reconcile(state, active, threshold, now, zone);
         if (!state.equals(next)) save(db, next);
-        return new Evaluation(next, current, active, label, threshold, now, zone);
-    }
-
-    private static long previouslyTrackedMillis(SupportSQLiteDatabase db, Entry active, long firstTrackedId) {
-        // Adjacent entries of the same type share the allowance. Only their closed durations count.
-        try (Cursor cursor = db.query("SELECT COALESCE(SUM(MAX(0, end_ts - start_ts)), 0) FROM event "
-                + "WHERE type = ? AND id >= ? AND id < ? AND end_ts IS NOT NULL AND id > COALESCE("
-                + "(SELECT MAX(id) FROM event WHERE type <> ? AND id >= ? AND id < ?), 0)",
-                new Object[]{active.type, firstTrackedId, active.id, active.type, firstTrackedId, active.id})) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0;
-        }
-    }
-
-    private static long latestResetId(SupportSQLiteDatabase db, long firstTrackedId, long handledEntry) {
-        try (Cursor cursor = db.query("SELECT MAX(e.id) FROM event e JOIN category c ON c.type = e.type "
-                + "WHERE e.id >= ? AND e.id > ? AND c.role IN ('break', 'sleep')",
-                new Object[]{firstTrackedId, handledEntry})) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0;
-        }
-    }
-
-    private static TypeSwitch latestTypeSwitch(SupportSQLiteDatabase db, long firstTrackedId, long handledEntry,
-                                               long now) {
-        // Journal order recovers category changes from committed entries, including changes after idle.
-        try (Cursor cursor = db.query("SELECT n.id, n.start_ts, n.type, nc.role, p.type, pc.role "
-                + "FROM event n JOIN category nc ON nc.type = n.type "
-                + "JOIN event p ON p.id = (SELECT id FROM event WHERE id < n.id AND id >= ? "
-                + "ORDER BY id DESC LIMIT 1) JOIN category pc ON pc.type = p.type "
-                + "WHERE n.id > ? AND n.start_ts <= ? ORDER BY n.id DESC",
-                new Object[]{firstTrackedId, Math.max(handledEntry, firstTrackedId), now})) {
-            while (cursor.moveToNext()) {
-                Activity next = new Activity(cursor.getLong(0), cursor.getLong(1), cursor.getString(2), cursor.getString(3));
-                if (BreakRules.isTypeSwitch(cursor.getString(4), cursor.getString(5), next)) {
-                    return new TypeSwitch(next.id(), next.start());
-                }
-            }
-        }
-        return null;
+        return new Evaluation(next, active, label, threshold, now, zone);
     }
 
     private static State load(SupportSQLiteDatabase db) {
