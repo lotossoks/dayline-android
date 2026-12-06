@@ -4,6 +4,18 @@ import android.app.Instrumentation;
 import android.content.*;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.app.Activity;
+import android.os.Build;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inspector.WindowInspector;
+import android.widget.DatePicker;
+import android.widget.TimePicker;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.function.BooleanSupplier;
 
 /** Opt-in end-to-end run on a disposable emulator. Launches the APK and operates visible controls. */
@@ -50,6 +62,121 @@ final class JournalSmoke {
         test.startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
     private boolean active(String type) { Entry e = dao.active(); return e != null && type.equals(e.type); }
+
+    private void tapReachable(String label) {
+        int[] direction = {AccessibilityNodeInfo.ACTION_SCROLL_FORWARD};
+        await(() -> {
+            AccessibilityNodeInfo target = find(label);
+            if (target != null) {
+                while (target != null && !target.isClickable()) target = target.getParent();
+                return target != null && target.isEnabled() && target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            }
+            AccessibilityNodeInfo list = scrollable(test.getUiAutomation().getRootInActiveWindow());
+            if (list != null && !list.performAction(direction[0])) {
+                direction[0] = direction[0] == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                        ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD : AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+            }
+            return false;
+        }, "journal action: " + label);
+    }
+
+    private static AccessibilityNodeInfo scrollable(AccessibilityNodeInfo node) {
+        if (node == null || node.isScrollable()) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo result = scrollable(node.getChild(i));
+            if (result != null) return result;
+        }
+        return null;
+    }
+
+    private static <T extends View> T findView(View view, Class<T> type) {
+        if (type.isInstance(view)) return type.cast(view);
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                T child = findView(group.getChildAt(i), type);
+                if (child != null) return child;
+            }
+        }
+        return null;
+    }
+
+    /** Set a value through the real platform picker and accept its positive button, in any locale. */
+    private <T extends View> void pick(String action, Class<T> type, java.util.function.Consumer<T> select) {
+        tapReachable(action);
+        if (Build.VERSION.SDK_INT < 29) throw new AssertionError("Editor picker UI test requires API 29+");
+        boolean[] picked = {false};
+        await(() -> {
+            test.runOnMainSync(() -> {
+                for (View window : WindowInspector.getGlobalWindowViews()) {
+                    T picker = findView(window, type);
+                    if (picker == null || !picker.isShown()) continue;
+                    select.accept(picker);
+                    picked[0] = window.findViewById(android.R.id.button1).performClick();
+                    return;
+                }
+            });
+            return picked[0];
+        }, "accept " + action);
+    }
+
+    void runEditor() {
+        if (dao.active() != null || dao.pendingDraft() != null) throw new AssertionError("Use an idle test journal");
+        String note = "Проверка ручной записи " + SystemClock.elapsedRealtime();
+        LocalDate today = LocalDate.now(), yesterday = today.minusDays(1);
+        ZoneId zone = ZoneId.systemDefault();
+        long start = yesterday.atTime(23, 59).atZone(zone).toInstant().toEpochMilli();
+        long end = today.atStartOfDay(zone).toInstant().toEpochMilli();
+        open();
+        Instrumentation.ActivityMonitor monitor = test.addMonitor("app.dayline.EntryEditorActivity", null, false);
+        try {
+            tapReachable("Добавить запись");
+            Activity editor = test.waitForMonitorWithTimeout(monitor, 5000);
+            if (editor == null) throw new AssertionError("plus opens editor");
+            await(() -> find("Выберите категорию") != null, "new category is empty");
+            if (find("Удалить") != null) throw new AssertionError("new entry offers deletion");
+            tapReachable("Сохранить");
+            await(() -> find("Выберите категорию занятия") != null, "incomplete entry stays open");
+            tapReachable("Выберите категорию");
+            tapReachable("Учёба");
+            tapReachable("Сохранить");
+            await(() -> find("Выберите подкатегорию занятия") != null, "subject required");
+            tapReachable("Выберите подкатегорию");
+            tapReachable("Матан");
+            pick("Дата начала", DatePicker.class, p -> p.updateDate(yesterday.getYear(), yesterday.getMonthValue()-1, yesterday.getDayOfMonth()));
+            pick("Время начала", TimePicker.class, p -> { p.setHour(23); p.setMinute(59); });
+            pick("Дата окончания", DatePicker.class, p -> p.updateDate(today.getYear(), today.getMonthValue()-1, today.getDayOfMonth()));
+            pick("Время окончания", TimePicker.class, p -> { p.setHour(0); p.setMinute(0); });
+            enter("Комментарий", note);
+            test.runOnMainSync(editor::recreate);
+            await(() -> editor.isDestroyed() && find(note) != null, "draft survives recreation");
+            tapReachable("Сохранить");
+            await(() -> dao.recent(1000).stream().anyMatch(e -> note.equals(e.comment)), "closed manual entry saved");
+        } finally { test.removeMonitor(monitor); }
+        Entry created = dao.recent(1000).stream().filter(e -> note.equals(e.comment)).findFirst().orElseThrow();
+        if (!"Матан".equals(created.subcategoryName) || created.subcategoryId == null || created.startTs != start || created.endTs != end || dao.active() != null) {
+            throw new AssertionError("overnight interval saved with exact selected dates and no running timer");
+        }
+        // Timer-created history can contain seconds and milliseconds below the picker's precision.
+        dao.saveClosed(created.id, created.type, created.subcategoryId, start + 321, end + 654, created.comment);
+        String when = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm:ss", Locale.forLanguageTag("ru"))
+                .format(LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(start), zone));
+        tapReachable("Изменить запись · Учёба · Матан · " + when);
+        await(() -> find(note) != null && find("Матан") != null, "pencil opens populated editor");
+        enter(note, note + " изменена");
+        tapReachable("Сохранить");
+        await(() -> (note + " изменена").equals(dao.entry(created.id).comment), "existing entry updated in place");
+        Entry edited = dao.entry(created.id);
+        if (edited.startTs != start + 321 || edited.endTs != end + 654 || !created.subcategoryId.equals(edited.subcategoryId)) {
+            throw new AssertionError("comment edit preserved exact timestamps and subject");
+        }
+        tapReachable("Изменить запись · Учёба · Матан · " + when);
+        tapReachable("Удалить");
+        tapReachable("Отмена");
+        if (dao.entry(created.id) == null) throw new AssertionError("cancel deletion retained entry");
+        tapReachable("Удалить");
+        tapReachable("Удалить запись");
+        await(() -> dao.entry(created.id) == null, "confirmed deletion");
+    }
 
     void run() {
         if (dao.active() != null || dao.pendingDraft() != null) throw new AssertionError("Use disposable installation with idle journal");
