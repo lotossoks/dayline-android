@@ -25,9 +25,11 @@ public final class DaylineInstrumentation extends Instrumentation {
                 if ("true".equals(options.getString("calendar"))) CalendarChecks.withTestGoogleCalendar(this, smoke::run);
                 else smoke.run();
             }
+            if ("true".equals(options.getString("subjects"))) new JournalSmoke(this).runSubjects();
             result.putString("stream", "PASS: " + checks + " journal checks, " + breakChecks + " break timeline checks, " + backups + " backup checks; exports passed. Slider=" + options.getString("slider", "false")
                     + " Compact=" + options.getString("compact", "false")
                     + " Calendar=" + options.getString("calendar", "false")
+                    + " Subjects=" + options.getString("subjects", "false")
                     + " Editor=" + options.getString("editor", "false") + " UI=" + options.getString("smoke") + "\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {

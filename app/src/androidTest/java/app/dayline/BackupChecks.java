@@ -89,6 +89,14 @@ public final class BackupChecks {
             check(into.metricCount(JournalMetric.SNOOZE, now - 60_000, now) == 1, "raw metric restored");
             check(into.pendingCalendar().isEmpty() && into.entry(work).calendarEventId == null,
                     "restored entries remain local");
+            JSONObject v2 = new JSONObject(json);
+            v2.put("version", 2);
+            v2.remove("subcategories");
+            JSONArray categories = v2.getJSONArray("categories");
+            for (int i = 0; i < categories.length(); i++) categories.getJSONObject(i).remove("remindBreak");
+            JournalBackup.restore(target, JournalBackup.read(context, bytes(v2.toString()), now));
+            check(into.subcategories("study").size() == 5 && into.category(custom.type).remindBreak
+                    && !into.category("move").remindBreak, "older journal backups receive subjects and focus defaults");
             check(into.topics().size() == 1 && into.topics().get(0).id == topicId,
                     "target private queue survives replacement");
             try (Cursor reminders = target.getOpenHelper().getReadableDatabase().query("SELECT * FROM break_reminder")) {

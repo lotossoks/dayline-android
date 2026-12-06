@@ -47,6 +47,11 @@ public final class CompactTimerWidget extends TimerWidget {
                 bindButton(context, button, R.id.compact_button, id, shown.get(i), state, true);
                 row.addView(R.id.compact_row, button);
             }
+            for (int i = shown.size() - start; i < columns; i++) {
+                RemoteViews empty = new RemoteViews(pkg, R.layout.widget_compact_button);
+                empty.setViewVisibility(R.id.compact_button, android.view.View.INVISIBLE);
+                row.addView(R.id.compact_row, empty);
+            }
             grid.addView(R.id.compact_grid, row);
         }
         return grid;

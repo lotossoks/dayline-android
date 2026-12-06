@@ -322,7 +322,8 @@ public final class EntryEditorActivity extends JournalActivity {
     private void confirmDelete() {
         confirmation = new AlertDialog.Builder(this)
                 .setTitle("Удалить запись?")
-                .setMessage("Запись исчезнет из ленты событий.")
+                .setMessage(original.calendarTarget == null ? "Запись исчезнет из ленты событий."
+                        : "Dayline удалит запись из ленты и связанного календаря.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить запись", (d, which) -> commit(dao -> {
                     if (!dao.deleteClosed(id)) throw new IllegalStateException("Запись больше недоступна");

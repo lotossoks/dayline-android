@@ -59,7 +59,8 @@ final class JournalSmoke {
     }
 
     private void open() {
-        test.startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        test.startActivitySync(new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
     }
     private boolean active(String type) { Entry e = dao.active(); return e != null && type.equals(e.type); }
 
@@ -117,6 +118,46 @@ final class JournalSmoke {
             });
             return picked[0];
         }, "accept " + action);
+    }
+
+    void runSubjects() {
+        open();
+        Entry current = dao.active();
+        if (current != null) {
+            String parent = dao.category(current.type).name;
+            if (current.subcategoryName != null) {
+                tap("Выбрать подкатегорию · " + parent);
+                tap("■  " + current.subcategoryName);
+            } else tap("Остановить " + parent);
+            await(() -> dao.active() == null, "stop previous test timer");
+        }
+        tap("Выбрать подкатегорию · Учёба");
+        tap("▶  Матан");
+        await(() -> dao.active() != null && "Матан".equals(dao.active().subcategoryName), "subject selected on main");
+        await(() -> {
+            var root = test.getUiAutomation().getRootInActiveWindow();
+            return root != null && !root.findAccessibilityNodeInfosByText("До перерыва").isEmpty();
+        }, "main screen countdown");
+        tap("Выбрать подкатегорию · Учёба");
+        tap("■  Матан");
+        await(() -> dao.active() == null, "stop selected subject");
+        tap("Настройки");
+        tap("Перемещение");
+        tap("Подкатегории");
+        tap("Добавить подкатегорию");
+        String name = "Метро " + SystemClock.elapsedRealtime();
+        enter("Название", name);
+        tap("Сохранить");
+        await(() -> find(name) != null, "custom subject saved and visible");
+        tap("Назад");
+        tap("Отмена");
+        tap("Назад");
+        tap("Выбрать подкатегорию · Перемещение");
+        tap("▶  " + name);
+        await(() -> dao.active() != null && name.equals(dao.active().subcategoryName), "custom subject started");
+        tap("Выбрать подкатегорию · Перемещение");
+        tap("■  " + name);
+        await(() -> dao.active() == null, "custom subject stopped");
     }
 
     void runEditor() {

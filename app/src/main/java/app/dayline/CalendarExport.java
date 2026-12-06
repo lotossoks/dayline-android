@@ -72,8 +72,13 @@ final class CalendarExport {
             }
             String marker = "dayline://event/" + install + "/" + row.id;
             Long existing = find(c.getContentResolver(), target, marker, row.remote, row.start, row.end);
-            if (existing != null) c.getContentResolver().delete(ContentUris.withAppendedId(Events.CONTENT_URI, existing),
-                    Events.CALENDAR_ID + "=?", new String[]{String.valueOf(target.id)});
+            if (existing != null) {
+                // CalendarProvider accepts an event-ID URI only with an empty selection.
+                ContentResolver resolver = c.getContentResolver();
+                int removed = resolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, existing), null, null);
+                if (removed == 0 && find(resolver, target, marker, row.remote, row.start, row.end) != null)
+                    throw new IOException("Календарь не подтвердил удаление");
+            }
             dao.finishRemoval(row.id);
         }
         if (otherCalendar) throw new SyncWork.NeedsSetup("Есть правки для прежнего календаря. Для их отправки снова выберите его.");

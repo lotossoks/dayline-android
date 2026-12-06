@@ -52,6 +52,10 @@ public final class JournalChecks {
             dao.acknowledgeExport(exported, 17);
             check(dao.entry(manual).calendarPending == 1, "stale provider ack cannot lose an edit");
             check(dao.deleteClosed(manual) && !dao.deleteClosed(manual), "delete once");
+            long priorFrame = dao.latestEventId();
+            long transientEntry = dao.saveClosed(0, "move", now - 600, now, "");
+            dao.deleteClosed(transientEntry);
+            check(!dao.switchSubject("study", micro, 0, priorFrame, now + 2700), "idle picker cannot replay after newer deleted interval");
             check(dao.removals().get(0).remote == 17, "queue deletion after local remove");
             dao.switchTo("work",0,now+3000);
             long work = dao.active().id;
@@ -108,6 +112,8 @@ public final class JournalChecks {
                         "move titles and descriptions to comments");
                 check(Category.STUDY.equals(dao.category(study.type).role), "recognize legacy study role");
                 check(dao.subcategories(study.type).size() == 5 && dao.category(study.type).remindBreak, "reuse legacy Study with its five subjects");
+                dao.saveClosed(overlapId, study.type, study.startTs, study.endTs, "Правка старой записи");
+                check(dao.entry(overlapId).calendarPending == 0, "editing imported history keeps its original visibility");
                 Entry firstOpen = dao.entry(firstOpenId);
                 Entry secondOpen = dao.entry(secondOpenId);
                 check(firstOpen.endTs != null && firstOpen.endTs.equals(secondOpen.endTs)
