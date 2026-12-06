@@ -29,6 +29,12 @@ final class Tracker {
         catch (RuntimeException e) { Log.w("Dayline", "Could not refresh an Android service", e); }
     }
 
+    static void afterHistoryChange(Context c) {
+        dispatch(() -> SyncWork.calendar(c));
+        dispatch(() -> notifyViews(c));
+        dispatch(() -> Breaks.refresh(c));
+    }
+
     static void afterRestore(Context c) {
         SyncWork.prefs(c).edit().remove("sourceId").commit();
         var shown = c.getSharedPreferences("MainActivity", Context.MODE_PRIVATE);

@@ -8,6 +8,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -19,6 +21,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.Space;
@@ -259,7 +262,10 @@ public final class MainActivity extends Activity {
         }
         add(header, button(this, "Темы для психолога", false,
                 () -> startActivity(new Intent(this, TopicActivity.class))), 8);
-        add(header, text(this, "Лента событий", 21, INK, true), 22);
+        LinearLayout feedHeading = row(this);
+        weight(feedHeading, text(this, "Лента событий", 21, INK, true));
+        feedHeading.addView(iconAction(R.drawable.ic_add, "Добавить запись", () -> editEntry(0)));
+        add(header, feedHeading, 22);
         if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
         gap(header, 12);
         updateElapsed();
@@ -270,6 +276,22 @@ public final class MainActivity extends Activity {
         history.notifyDataSetChanged();
         journal.setSelectionFromTop(scrollPosition, scrollTop);
         visibleState = true;
+    }
+
+    private void editEntry(long id) {
+        startActivity(new Intent(this, EntryEditorActivity.class).putExtra(EntryEditorActivity.ENTRY_ID, id));
+    }
+
+    private ImageButton iconAction(int icon, String description, Runnable action) {
+        ImageButton button = new ImageButton(this);
+        int size = dp(this, 48);
+        button.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+        button.setImageResource(icon);
+        button.setContentDescription(description);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x25216b58),
+                bg(MINT, 0, 14, this), null));
+        button.setOnClickListener(v -> action.run());
+        return button;
     }
 
     private void rememberScroll() {
@@ -482,7 +504,7 @@ public final class MainActivity extends Activity {
         private final TextView range;
         private final TextView phase;
         private final TextView comment;
-        private final TextView edit;
+        private final ImageButton edit;
         private Entry entry;
 
         HistoryRow() {
@@ -494,13 +516,14 @@ public final class MainActivity extends Activity {
             phase = button(MainActivity.this, "Закрытие дня · фаза 1", false, () -> openDraft(entry.id));
             phase.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             comment = text(MainActivity.this, "", 15, INK, false);
-            edit = button(MainActivity.this, "Добавить комментарий", false, () -> editComment(entry));
-            edit.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            add(box, name, 0);
+            LinearLayout titleRow = row(MainActivity.this);
+            weight(titleRow, name);
+            edit = iconAction(R.drawable.ic_edit, "Изменить запись", () -> editEntry(entry.id));
+            titleRow.addView(edit);
+            add(box, titleRow, 0);
             add(box, range, 5);
             add(box, phase, 8);
             add(box, comment, 8);
-            add(box, edit, 10);
             add(this, box, 0);
             gap(this, 10);
         }
@@ -508,7 +531,9 @@ public final class MainActivity extends Activity {
         void bind(Entry entry) {
             this.entry = entry;
             String category = activityName(entry.type);
-            name.setText(category);
+            String title = entry.subcategoryName == null || entry.subcategoryName.isEmpty()
+                    ? category : category + " · " + entry.subcategoryName;
+            name.setText(title);
             ZoneId zone = ZoneId.systemDefault();
             var start = Instant.ofEpochMilli(entry.startTs).atZone(zone);
             var end = Instant.ofEpochMilli(entry.endTs).atZone(zone);
@@ -518,9 +543,7 @@ public final class MainActivity extends Activity {
             boolean hasText = hasComment(entry);
             comment.setVisibility(hasText ? View.VISIBLE : View.GONE);
             comment.setText(entry.comment);
-            String action = hasText ? "Изменить комментарий" : "Добавить комментарий";
-            edit.setText(action);
-            edit.setContentDescription(action + " · " + category + " · " + DATE_TIME.format(start));
+            edit.setContentDescription("Изменить запись · " + title + " · " + DATE_TIME.format(start));
         }
     }
 }

@@ -17,6 +17,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".EntryEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".BackupActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false" />
         <activity android:name=".DayTasksActivity" android:exported="false" />
