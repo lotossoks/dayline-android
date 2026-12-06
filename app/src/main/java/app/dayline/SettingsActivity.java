@@ -91,6 +91,8 @@ public final class SettingsActivity extends JournalActivity {
         add(form, role, 4);
         AlertDialog dlg = new AlertDialog.Builder(this).setTitle(fresh ? "Новая категория" : existing.name).setView(scroll)
                 .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null).create();
+        if (!fresh) dlg.setButton(AlertDialog.BUTTON_NEUTRAL, "Подкатегории", (dialog, which) -> startActivity(
+                new Intent(this, SubcategorySettings.class).putExtra("type", existing.type).putExtra("name", existing.name)));
         dlg.show();
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String label = name.getText().toString().trim(), hex = color.getText().toString().trim();

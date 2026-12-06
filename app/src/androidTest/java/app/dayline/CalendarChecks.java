@@ -38,7 +38,7 @@ final class CalendarChecks {
                         new String[]{Events.CALENDAR_ID, Events.DTSTART, Events.DTEND, Events.TITLE}, null, null, null)) {
                     Category category = Journal.get(c).dao().category(entry.type);
                     if (stored == null || !stored.moveToFirst() || stored.getLong(0) != id || stored.getLong(1) != entry.startTs
-                            || stored.getLong(2) != entry.endTs || !category.calendarTitle.equals(stored.getString(3)))
+                            || stored.getLong(2) != entry.endTs || !(category.calendarTitle + (entry.subcategoryName == null ? "" : " · " + entry.subcategoryName)).equals(stored.getString(3)))
                         throw new AssertionError("Calendar Provider mapping failed for " + entry.id);
                 }
             }
@@ -78,5 +78,34 @@ final class CalendarChecks {
                         || !event.comment.equals(row.getString(3)) || row.getInt(4) != cat.color) throw new AssertionError("Provider values");
             }
         } finally { r.delete(ContentUris.withAppendedId(calendars, id), null, null); }
+        withTestGoogleCalendar(test, () -> {
+            try {
+                JournalDao dao = Journal.get(c).dao();
+                long now = System.currentTimeMillis() - 60_000;
+                Subcategory subject = dao.subcategories("study").get(2);
+                long item = dao.saveClosed(0, "study", subject.id, now - 1000, now, "Создание");
+                CalendarExport.drain(c);
+                long remote = dao.entry(item).calendarEventId;
+                Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, remote);
+                // Simulate a provider that stripped the marker during cloud sync.
+                ContentValues strip = new ContentValues();
+                strip.putNull(Events.CUSTOM_APP_URI);
+                r.update(uri, strip, null, null);
+                dao.saveClosed(item, "study", subject.id, now - 5000, now + 1000, "Правка");
+                CalendarExport.drain(c);
+                if (dao.entry(item).calendarEventId != remote) throw new AssertionError("Replaced provider row on edit");
+                try (Cursor row = r.query(uri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART}, null,null,null)) {
+                    if (!row.moveToFirst() || !"Учёба · Матан".equals(row.getString(0)) || !"Правка".equals(row.getString(1))
+                            || row.getLong(2) != now-5000) throw new AssertionError("Missing edited provider values");
+                }
+                dao.deleteClosed(item);
+                CalendarExport.drain(c);
+                CalendarExport.drain(c);
+                try (Cursor row = r.query(uri,new String[]{Events.DELETED},null,null,null)) {
+                    if (row.moveToFirst() && row.getInt(0)==0) throw new AssertionError("Provider row still live");
+                }
+                if (!dao.removals().isEmpty()) throw new AssertionError("Deletion still pending");
+            } catch (Exception error) { throw new AssertionError(error); }
+        });
     }
 }

@@ -52,6 +52,7 @@ public final class MainActivity extends Activity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<String, Category> categoriesByType = new HashMap<>();
+    private final java.util.Set<String> subjectTypes = new java.util.HashSet<>();
     private final List<TextView> activityButtons = new ArrayList<>();
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
@@ -71,6 +72,8 @@ public final class MainActivity extends Activity {
     private TextView more;
     private TextView elapsed;
     private TextView reminderButton;
+    private long countdownUntil;
+    private TextView countdown;
     private long requestId;
     private HistoryAdapter history;
     private Entry active;
@@ -209,9 +212,12 @@ public final class MainActivity extends Activity {
                 // One extra row detects another page; a possible open entry is shown in its own card.
                 List<Entry> entries = new ArrayList<>(dao.recent(limit + 2));
                 entries.removeIf(entry -> entry.endTs == null);
+                List<String> types = dao.typesWithSubcategories();
                 DayDraft draft = dao.pendingDraft();
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
+                    subjectTypes.clear();
+                    subjectTypes.addAll(types);
                     render(categories, current, entries, draft, limit);
                     offerDraftOrPermission();
                 });
@@ -237,6 +243,7 @@ public final class MainActivity extends Activity {
         rememberScroll();
         categoriesByType.clear();
         for (Category category : categories) categoriesByType.put(category.type, category);
+        if (current == null || active == null || current.id != active.id) countdownUntil = 0;
         active = current;
         pendingDraft = draft;
 
@@ -249,10 +256,12 @@ public final class MainActivity extends Activity {
         reminderButton.setVisibility(View.GONE);
         add(header, reminderButton, 8);
         TextView target = reminderButton;
-        Breaks.get(this, reminder -> {
+        Breaks.getStatus(this, status -> {
             if (!resumed || target != reminderButton) return;
-            requestId = reminder == null ? 0 : reminder.id;
-            target.setVisibility(reminder == null ? View.GONE : View.VISIBLE);
+            requestId = status.requestId();
+            countdownUntil = active != null && active.id == status.entryId() ? status.countdownUntil() : 0;
+            target.setVisibility(requestId == 0 ? View.GONE : View.VISIBLE);
+            updateElapsed();
         });
         if (draft != null) {
             add(header, button(this, "Незакрытые задачи на завтра", false, () -> openDraft(draft.id)), 12);
@@ -281,6 +290,7 @@ public final class MainActivity extends Activity {
     private View activeCard() {
         LinearLayout box = card(this);
         elapsed = null;
+        countdown = null;
         if (active == null) {
             add(box, text(this, "Таймер остановлен", 18, INK, true), 0);
             return box;
@@ -288,9 +298,12 @@ public final class MainActivity extends Activity {
         Entry current = active;
         box.setBackground(bg(MINT, LINE, 20, this));
         add(box, label(this, "●  Сейчас идёт"), 0);
-        add(box, text(this, activityName(current.type), 22, INK, true), 7);
+        add(box, text(this, activityName(current.type) + (current.subcategoryName == null ? "" : " · " + current.subcategoryName), 22, INK, true), 7);
         elapsed = text(this, "", 26, GREEN, true);
         add(box, elapsed, 6);
+        countdown = label(this, "");
+        countdown.setVisibility(View.GONE);
+        add(box, countdown, 4);
         if (hasComment(current)) add(box, text(this, current.comment, 15, INK, false), 10);
         add(box, button(this, hasComment(current) ? "Изменить комментарий" : "Добавить комментарий",
                 false, () -> editComment(current)), 10);
@@ -309,10 +322,16 @@ public final class MainActivity extends Activity {
             }
             Category category = categories.get(i);
             boolean running = active != null && active.type.equals(category.type);
-            TextView control = button(this, (running ? "■" : "▶") + "  " + category.name,
-                    running, () -> switchActivity(category.type));
+            boolean pick = subjectTypes.contains(category.type);
+            TextView control = button(this, (running ? "■" : "▶") + "  " + category.name + (pick ? "  ›" : ""),
+                    running, () -> {
+                if (pick) {
+                    notificationPromptPending = true;
+                    startActivity(SubcategoryPicker.intent(this, category.type, active == null ? 0 : active.id, -1));
+                } else switchActivity(category.type);
+            });
             control.setMinHeight(dp(this, 72));
-            control.setContentDescription((running ? "Остановить " : "Запустить ") + category.name);
+            control.setContentDescription((pick ? "Выбрать подкатегорию · " : running ? "Остановить " : "Запустить ") + category.name);
             control.setEnabled(!switching);
             activityButtons.add(control);
             pair.addView(control, new LinearLayout.LayoutParams(0, -2, 1));
@@ -357,7 +376,12 @@ public final class MainActivity extends Activity {
 
     private void updateElapsed() {
         if (elapsed == null || active == null) return;
-        elapsed.setText(TimeMath.clock(System.currentTimeMillis() - active.startTs));
+        long now = System.currentTimeMillis();
+        elapsed.setText(TimeMath.clock(now - active.startTs));
+        if (countdown != null) {
+            countdown.setVisibility(countdownUntil > now ? View.VISIBLE : View.GONE);
+            if (countdownUntil > now) countdown.setText("До перерыва · " + TimeMath.clock(countdownUntil - now + 999));
+        }
     }
 
     private String activityName(String type) {

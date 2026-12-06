@@ -60,16 +60,17 @@ public final class DayTasksActivity extends JournalActivity {
         background(() -> {
             JournalDao dao = Journal.get(this).dao();
             DayDraft saved = dao.draft(phaseId);
-            if (saved.state != 0 && !repeat) return null;
+            if (saved == null || (saved.state != 0 && !repeat)) return null;
             dao.saveDraft(phaseId, lines);
-            return dao.entry(phaseId);
-        }, event -> {
-            if (event == null) {
+            Entry event = dao.entry(phaseId);
+            return event == null ? saved.detachedEnd : event.endTs;
+        }, end -> {
+            if (end == null) {
                 export.setEnabled(true);
                 confirmRepeat();
                 return;
             }
-            String date = Instant.ofEpochMilli(event.endTs).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+            String date = Instant.ofEpochMilli(end).atZone(ZoneId.systemDefault()).toLocalDate().toString();
             try {
                 startActivity(shareIntent(date, lines));
             } catch (ActivityNotFoundException e) {

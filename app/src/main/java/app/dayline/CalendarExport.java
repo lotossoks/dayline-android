@@ -40,7 +40,7 @@ final class CalendarExport {
     static synchronized void drain(Context c) throws Exception {
         JournalDao dao = Journal.get(c).dao();
         List<Entry> pending = dao.pendingCalendar();
-        if (pending.isEmpty()) return;
+        if (pending.isEmpty() && dao.removals().isEmpty()) return;
         if (!permitted(c)) throw new SyncWork.NeedsSetup("Разрешите доступ к календарю в настройках Dayline.");
         SharedPreferences prefs = SyncWork.prefs(c);
         long id = prefs.getLong("calendarId", -1);
@@ -59,11 +59,22 @@ final class CalendarExport {
                 otherCalendar = true;
                 continue;
             }
-            if (row.calendarTarget == null) dao.bindCalendar(row.id, target.id, target.account);
+            if (row.calendarTarget == null && dao.bindCalendar(row.id, target.id, target.account) == 0) continue;
             Category cat = dao.category(row.type);
             String marker = "dayline://event/" + install + "/" + row.id;
             long remote = write(c.getContentResolver(), target, palette, cat, row, marker);
-            dao.calendarDone(row.id, remote, row.comment);
+            dao.acknowledgeExport(row, remote);
+        }
+        for (CalendarRemoval row : dao.removals()) {
+            if (row.target != target.id || !row.account.equals(target.account)) {
+                otherCalendar = true;
+                continue;
+            }
+            String marker = "dayline://event/" + install + "/" + row.id;
+            Long existing = find(c.getContentResolver(), target, marker, row.remote, row.start, row.end);
+            if (existing != null) c.getContentResolver().delete(ContentUris.withAppendedId(Events.CONTENT_URI, existing),
+                    Events.CALENDAR_ID + "=?", new String[]{String.valueOf(target.id)});
+            dao.finishRemoval(row.id);
         }
         if (otherCalendar) throw new SyncWork.NeedsSetup("Есть правки для прежнего календаря. Для их отправки снова выберите его.");
     }
@@ -78,8 +89,7 @@ final class CalendarExport {
         return entries;
     }
 
-    static long write(ContentResolver resolver, Target target, Map<String,Integer> palette,
-                      Category category, Entry event, String marker) throws IOException {
+    private static Long find(ContentResolver resolver, Target target, String marker, Long remote, Long start, Long end) throws IOException {
         Long existing = null;
         try (Cursor refs = resolver.query(Events.CONTENT_URI, new String[]{Events._ID},
                 Events.CUSTOM_APP_URI + "=? AND " + Events.CALENDAR_ID + "=? AND " + Events.DELETED + "=0",
@@ -87,16 +97,24 @@ final class CalendarExport {
             if (refs == null) throw new IOException("Календарь недоступен");
             if (refs.moveToFirst()) existing = refs.getLong(0);
         }
-        if (existing == null && event.calendarEventId != null) {
+        if (existing == null && remote != null) {
             // The server may drop customAppUri after a round-trip. Keep using the saved provider id.
-            try (Cursor row = resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, event.calendarEventId),
-                    new String[]{Events.DELETED, Events.CALENDAR_ID, Events.DTSTART, Events.DTEND}, null, null, null)) {
-                if (row != null && row.moveToFirst() && row.getInt(0) == 0 && row.getLong(1) == target.id
-                        && row.getLong(2) == event.startTs && row.getLong(3) == event.endTs) existing = event.calendarEventId;
+            try (Cursor row = resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, remote),
+                    new String[]{Events.DELETED, Events.CALENDAR_ID, Events.DTSTART, Events.DTEND, Events.CUSTOM_APP_URI}, null, null, null)) {
+                if (row == null) throw new IOException("Календарь недоступен");
+                if (row.moveToFirst() && row.getInt(0) == 0 && row.getLong(1) == target.id
+                        && row.isNull(4) && start != null && end != null && row.getLong(2) == start && row.getLong(3) == end) existing = remote;
             }
         }
+        return existing;
+    }
+
+    static long write(ContentResolver resolver, Target target, Map<String,Integer> palette,
+                      Category category, Entry event, String marker) throws IOException {
+        Long existing = find(resolver, target, marker, event.calendarEventId, event.exportedStart, event.exportedEnd);
         ContentValues values = new ContentValues();
-        values.put(Events.TITLE, category.calendarTitle == null ? category.name : category.calendarTitle);
+        String title = category.calendarTitle == null ? category.name : category.calendarTitle;
+        values.put(Events.TITLE, event.subcategoryName == null ? title : title + " · " + event.subcategoryName);
         values.put(Events.DESCRIPTION, event.comment);
         values.put(Events.DTSTART, event.startTs);
         values.put(Events.DTEND, event.endTs);

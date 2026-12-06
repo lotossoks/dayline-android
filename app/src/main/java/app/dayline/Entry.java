@@ -16,6 +16,10 @@ public final class Entry {
     @ColumnInfo(name = "start_ts") public long startTs;
     @ColumnInfo(name = "end_ts") public Long endTs;
     public String comment;
+    @ColumnInfo(name = "subcategory_id") public Long subcategoryId;
+    @ColumnInfo(name = "subcategory_name") public String subcategoryName;
+    @ColumnInfo(name = "exported_start") public Long exportedStart;
+    @ColumnInfo(name = "exported_end") public Long exportedEnd;
     @ColumnInfo(name = "calendar_pending", defaultValue = "0") public int calendarPending;
     @ColumnInfo(name = "calendar_event_id") public Long calendarEventId;
     @ColumnInfo(name = "calendar_target") public Long calendarTarget;

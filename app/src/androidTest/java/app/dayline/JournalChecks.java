@@ -17,7 +17,53 @@ public final class JournalChecks {
         JournalChecks test = new JournalChecks();
         test.migration(context);
         test.switches(context);
+        test.manualAndSubjects(context);
         return test.checks;
+    }
+
+    private void manualAndSubjects(Context context) throws Exception {
+        String name = "manual-subject-test.db";
+        context.deleteDatabase(name);
+        try (Journal journal = Journal.open(context, name)) {
+            JournalDao dao = journal.dao();
+            long now = System.currentTimeMillis() - 60_000;
+            var options = dao.subcategories("study");
+            check(options.stream().map(o -> o.name).collect(java.util.stream.Collectors.joining(","))
+                    .equals("ТВиМС,Микра,Матан,ДатаИнж,Курсовая"), "default subject order");
+            long math = options.get(2).id, micro = options.get(1).id;
+            check(!dao.switchTo("study", 0, now), "subject required");
+            check(dao.switchSubject("study", math, 0, -1, now), "start selected subject");
+            long first = dao.active().id;
+            long manual = dao.saveClosed(0, "work", now - 300, now + 400, "Наложение");
+            check(dao.active().id == first && dao.entry(manual).calendarPending == 1, "overlap while tracking");
+            check(dao.switchSubject("study", micro, first, -1, now + 1000), "switch subjects");
+            check(dao.entry(first).endTs == now + 1000 && "Микра".equals(dao.active().subcategoryName), "switch at one boundary");
+            check(!dao.deleteClosed(dao.active().id), "cannot delete active timer");
+            check(dao.switchSubject("study", micro, dao.active().id, -1, now + 2000) && dao.active() == null, "stop selected subject");
+            dao.saveSubcategory("study", math, "Математика");
+            check("Матан".equals(dao.entry(first).subcategoryName), "preserve original subject label");
+            dao.archiveSubcategory(math);
+            dao.saveClosed(first,"study",math,now-1,now+1500,"архив");
+            check("Матан".equals(dao.entry(first).subcategoryName) && dao.subcategories("study").size()==4, "editable archived history");
+            Entry exported = dao.entry(manual);
+            dao.bindCalendar(manual, 10,"fixture");
+            dao.saveClosed(manual, "move", now-100, now+100, "Изменение");
+            dao.acknowledgeExport(exported, 17);
+            check(dao.entry(manual).calendarPending == 1, "stale provider ack cannot lose an edit");
+            check(dao.deleteClosed(manual) && !dao.deleteClosed(manual), "delete once");
+            check(dao.removals().get(0).remote == 17, "queue deletion after local remove");
+            dao.switchTo("work",0,now+3000);
+            long work = dao.active().id;
+            dao.switchTo("sleep",work,now+4000);
+            dao.saveDraft(work, "Из черновика");
+            dao.deleteClosed(work);
+            check(dao.entry(work) == null && dao.draft(work).detachedEnd == now+4000, "independent daily draft retained");
+            java.io.ByteArrayOutputStream file = new java.io.ByteArrayOutputStream();
+            JournalBackup.write(journal,file,now+5000);
+            JournalBackup.restore(journal,JournalBackup.read(context,new java.io.ByteArrayInputStream(file.toByteArray()),now+5000));
+            check("Из черновика".equals(dao.draft(work).text) && dao.subcategory(math).archived
+                    && "Матан".equals(dao.entry(first).subcategoryName), "subjects, detached task and history survive backup");
+        } finally { context.deleteDatabase(name); }
     }
 
     private void migration(Context context) {
@@ -60,6 +106,7 @@ public final class JournalChecks {
                 check("Отчёт\nДобавить таблицу".equals(work.comment) && "Лекция".equals(study.comment),
                         "move titles and descriptions to comments");
                 check(Category.STUDY.equals(dao.category(study.type).role), "recognize legacy study role");
+                check(dao.subcategories(study.type).size() == 5 && dao.category(study.type).remindBreak, "reuse legacy Study with its five subjects");
                 Entry firstOpen = dao.entry(firstOpenId);
                 Entry secondOpen = dao.entry(secondOpenId);
                 check(firstOpen.endTs != null && firstOpen.endTs.equals(secondOpen.endTs)
@@ -88,7 +135,7 @@ public final class JournalChecks {
         Journal journal = Journal.open(context, name);
         try {
             JournalDao dao = journal.dao();
-            check(dao.categories().size() == 4 && dao.active() == null, "seed four categories on clean install");
+            check(dao.categories().size() == 5 && dao.active() == null, "seed categories including Study on clean install");
             Category study = new Category();
             study.type = "seminar";
             study.name = "Семинар";

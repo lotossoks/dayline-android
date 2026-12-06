@@ -8,7 +8,7 @@ import androidx.room.RoomDatabase;
 import androidx.sqlite.db.SupportSQLiteDatabase;
 
 @Database(entities = {Category.class, Entry.class, JournalMetric.class, DayDraft.class,
-        TopicRow.class, BreakReminderRow.class}, version = 2)
+        TopicRow.class, BreakReminderRow.class, Subcategory.class, CalendarRemoval.class}, version = 3)
 public abstract class Journal extends RoomDatabase {
     private static Journal instance;
 
@@ -21,10 +21,11 @@ public abstract class Journal extends RoomDatabase {
 
     static Journal open(Context context, String name) {
         return Room.databaseBuilder(context.getApplicationContext(), Journal.class, name)
-                .addMigrations(new LegacyJournalMigration())
+                .addMigrations(new LegacyJournalMigration(), new JournalUpgrade())
                 .addCallback(new Callback() {
                     @Override public void onCreate(@NonNull SupportSQLiteDatabase db) {
                         seedCategories(db);
+                        JournalUpgrade.configureCategories(db);
                     }
                 })
                 .build();

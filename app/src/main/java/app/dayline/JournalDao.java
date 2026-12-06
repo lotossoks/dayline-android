@@ -25,6 +25,42 @@ public abstract class JournalDao {
     @Query("SELECT * FROM category WHERE type = :type")
     public abstract Category category(String type);
 
+    @Query("SELECT * FROM subcategory WHERE type=:type AND archived=0 ORDER BY id")
+    public abstract List<Subcategory> subcategories(String type);
+
+    @Query("SELECT DISTINCT type FROM subcategory WHERE archived=0")
+    public abstract List<String> typesWithSubcategories();
+
+    @Query("SELECT * FROM subcategory ORDER BY id")
+    public abstract List<Subcategory> allSubcategories();
+
+    @Query("SELECT * FROM subcategory WHERE id=:id")
+    public abstract Subcategory subcategory(long id);
+
+    @Insert abstract long insertSubcategory(Subcategory item);
+    @Query("UPDATE subcategory SET name=:name, archived=0 WHERE id=:id")
+    abstract void renameSubcategory(long id, String name);
+    @Query("UPDATE subcategory SET archived=1 WHERE id=:id")
+    public abstract void archiveSubcategory(long id);
+
+    @Transaction
+    public long saveSubcategory(String type, long id, String input) {
+        String name = input.trim();
+        if (name.isEmpty() || category(type) == null) throw new IllegalArgumentException("Введите название");
+        Subcategory item = id == 0 ? new Subcategory() : subcategory(id);
+        if (item == null || (id != 0 && !item.type.equals(type))) throw new IllegalArgumentException("Подкатегория недоступна");
+        for (Subcategory other : subcategories(type)) {
+            if (other.id != id && other.name.equalsIgnoreCase(name)) throw new IllegalArgumentException("Такое название уже есть");
+        }
+        if (id > 0) {
+            renameSubcategory(id, name);
+            return id;
+        }
+        item.type = type;
+        item.name = name;
+        return insertSubcategory(item);
+    }
+
     @Upsert
     public abstract void saveCategory(Category category);
 
@@ -50,6 +86,69 @@ public abstract class JournalDao {
 
     @Insert
     abstract long insertEvent(Entry entry);
+
+    @Query("UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=1 WHERE id=:id AND end_ts IS NOT NULL")
+    abstract void editClosed(long id, String type, Long subject, String name, long start, long end, String comment);
+
+    @Transaction
+    public long saveClosed(long id, String type, long start, long end, String comment) {
+        return saveClosed(id, type, null, start, end, comment);
+    }
+
+    @Transaction
+    public long saveClosed(long id, String type, Long subcategoryId, long start, long end, String comment) {
+        if (start <= 0 || end < start || end > System.currentTimeMillis() || category(type) == null)
+            throw new IllegalArgumentException("Проверьте категорию и время записи");
+        Entry row = id == 0 ? new Entry() : entry(id);
+        if (row == null || (id != 0 && row.endTs == null)) throw new IllegalArgumentException("Запись уже изменилась");
+        if (subcategoryId == null && !(id != 0 && type.equals(row.type) && row.subcategoryId == null)
+                && !subcategories(type).isEmpty()) throw new IllegalArgumentException("Выберите подкатегорию");
+        String name = null;
+        if (subcategoryId != null) {
+            if (type.equals(row.type) && subcategoryId.equals(row.subcategoryId)) name = row.subcategoryName;
+            else {
+                Subcategory selected = subcategory(subcategoryId);
+                if (selected == null || selected.archived || !selected.type.equals(type))
+                    throw new IllegalArgumentException("Выберите подкатегорию");
+                name = selected.name;
+            }
+        }
+        if (id != 0) {
+            editClosed(id, type, subcategoryId, name, start, end, comment);
+            return id;
+        }
+        row.type = type;
+        row.subcategoryId = subcategoryId;
+        row.subcategoryName = name;
+        row.startTs = start;
+        row.endTs = end;
+        row.comment = comment;
+        row.calendarPending = 1;
+        return insertEvent(row);
+    }
+
+    @Query("INSERT INTO calendar_removal (id,target,account,remote,start,end) SELECT id,calendar_target,calendar_account,calendar_event_id,exported_start,exported_end FROM event WHERE id=:id AND calendar_target IS NOT NULL AND calendar_account IS NOT NULL")
+    abstract void queueRemoval(long id);
+    @Query("SELECT * FROM calendar_removal ORDER BY id")
+    abstract List<CalendarRemoval> removals();
+    @Query("DELETE FROM calendar_removal WHERE id=:id")
+    abstract void finishRemoval(long id);
+    @Query("UPDATE day_draft SET detached_end=:end WHERE id=:id")
+    abstract void detachDraft(long id, long end);
+    @Query("DELETE FROM metric WHERE event_id=:id")
+    abstract void removeEventMetrics(long id);
+    @Query("DELETE FROM event WHERE id=:id AND end_ts IS NOT NULL")
+    abstract int removeClosed(long id);
+
+    @Transaction
+    public boolean deleteClosed(long id) {
+        Entry row = entry(id);
+        if (row == null || row.endTs == null) return false;
+        queueRemoval(id);
+        detachDraft(id, row.endTs);
+        removeEventMetrics(id);
+        return removeClosed(id) == 1;
+    }
 
     @Query("UPDATE event SET end_ts = :now, calendar_pending = 1 WHERE id = :id")
     abstract void closeEvent(long id, long now);
@@ -78,32 +177,45 @@ public abstract class JournalDao {
      */
     @Transaction
     public boolean switchTo(String type, long expectedId, long now) {
-        return switchTimer(type, expectedId, now);
+        return switchTimer(type, null, false, expectedId, now);
     }
 
     /** A widget frame may also check that the journal has not made a full idle-to-idle cycle. */
     @Transaction
     public boolean switchTo(String type, long expectedId, long expectedLatestId, long now) {
         if (expectedLatestId != -1 && latestEventId() != expectedLatestId) return false;
-        return switchTimer(type, expectedId, now);
+        return switchTimer(type, null, false, expectedId, now);
     }
 
-    private boolean switchTimer(String type, long expectedId, long now) {
+    @Transaction
+    public boolean switchSubject(String type, Long subcategoryId, long expectedId, long expectedLatest, long now) {
+        if (expectedLatest != -1 && latestEventId() != expectedLatest) return false;
+        return switchTimer(type, subcategoryId, true, expectedId, now);
+    }
+
+    private boolean switchTimer(String type, Long subcategoryId, boolean pickSubject, long expectedId, long now) {
         Entry current = active();
         long activeId = current == null ? 0 : current.id;
         if (expectedId != -1 && activeId != expectedId) return false;
         Category target = category(type);
         if (target == null) return false;
 
+        Subcategory subject = subcategoryId == null ? null : subcategory(subcategoryId);
+        boolean stopping = current != null && current.type.equals(type)
+                && (!pickSubject || java.util.Objects.equals(current.subcategoryId, subcategoryId));
+        if (!stopping && subcategoryId == null && !subcategories(type).isEmpty()) return false;
+        if (subcategoryId != null && !stopping && (subject == null || subject.archived || !subject.type.equals(type))) return false;
         if (current != null) {
             now = Math.max(now, current.startTs);
             closeEvent(current.id, now);
-            if (current.type.equals(type)) return true;
+            if (stopping) return true;
         }
 
         Entry next = new Entry();
         next.type = type;
         next.startTs = now;
+        next.subcategoryId = subcategoryId;
+        next.subcategoryName = subject == null ? null : subject.name;
         long id = insertEvent(next);
         if (firstTrackedId() == 0) log(JournalMetric.TRACKING_START, now, id);
         if (current != null) log(JournalMetric.GAPLESS_SWITCH, now, id);
@@ -129,7 +241,7 @@ public abstract class JournalDao {
     public abstract void calendarDone(long id, long calendarEventId);
 
     @Query("UPDATE event SET calendar_target = :target, calendar_account = :account WHERE id = :id AND calendar_target IS NULL")
-    public abstract void bindCalendar(long id, long target, String account);
+    public abstract int bindCalendar(long id, long target, String account);
 
     /** Retain pending status when the comment changed during the provider write. */
     @Query("""
@@ -139,6 +251,17 @@ public abstract class JournalDao {
             WHERE id = :id
             """)
     public abstract void calendarDone(long id, long calendarEventId, String exportedComment);
+
+    @Query("UPDATE event SET calendar_event_id=:remote, exported_start=:start, exported_end=:end, calendar_pending=CASE WHEN type=:type AND subcategory_name IS :name AND start_ts=:start AND end_ts=:end AND comment IS :comment THEN 0 ELSE 1 END WHERE id=:id")
+    abstract int recordExport(long id, long remote, long start, long end, String type, String name, String comment);
+    @Query("UPDATE calendar_removal SET remote=:remote, start=:start, end=:end WHERE id=:id")
+    abstract void recordRemovedExport(long id, long remote, long start, long end);
+    @Transaction
+    public void acknowledgeExport(Entry exported, long remote) {
+        if (recordExport(exported.id, remote, exported.startTs, exported.endTs, exported.type,
+                exported.subcategoryName, exported.comment) == 0)
+            recordRemovedExport(exported.id, remote, exported.startTs, exported.endTs);
+    }
 
     @Insert
     abstract void insertMetric(JournalMetric metric);
@@ -218,6 +341,9 @@ public abstract class JournalDao {
 
     @Insert
     abstract void restoreEvents(List<Entry> events);
+
+    @Insert
+    abstract void restoreSubcategories(List<Subcategory> rows);
 
     @Insert
     abstract void restoreMetrics(List<JournalMetric> metrics);
