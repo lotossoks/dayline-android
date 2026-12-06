@@ -199,4 +199,22 @@ public abstract class JournalDao {
 
     @Query("DELETE FROM topic WHERE id = :id")
     public abstract void removeTopic(long id);
+
+    @Query("SELECT * FROM metric ORDER BY id")
+    abstract List<JournalMetric> backupMetrics();
+
+    @Query("SELECT * FROM day_draft ORDER BY id")
+    abstract List<DayDraft> backupDrafts();
+
+    @Insert
+    abstract void restoreCategories(List<Category> categories);
+
+    @Insert
+    abstract void restoreEvents(List<Entry> events);
+
+    @Insert
+    abstract void restoreMetrics(List<JournalMetric> metrics);
+
+    @Insert
+    abstract void restoreDrafts(List<DayDraft> drafts);
 }
