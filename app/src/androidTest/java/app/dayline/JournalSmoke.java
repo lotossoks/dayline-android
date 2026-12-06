@@ -91,6 +91,7 @@ final class JournalSmoke {
         tap("Сохранить");
         await(() -> dao.categories().stream().anyMatch(category -> category.name.equals("Чтение")), "custom category saved");
         tap("Добавить виджет на рабочий стол");
+        tap("Добавить полный виджет");
         await(() -> find("Add to home screen") != null || find("Добавить на главный экран") != null, "launcher pin dialog");
         tap(find("Add to home screen") != null ? "Add to home screen" : "Добавить на главный экран");
         context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
