@@ -14,6 +14,11 @@ android {
         versionCode 4
         versionName '1.3.0'
         testInstrumentationRunner 'app.dayline.DaylineInstrumentation'
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments += ['room.schemaLocation': file('schemas').path]
+            }
+        }
     }
     signingConfigs {
         release {
@@ -33,4 +38,9 @@ android {
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     lint { abortOnError true; checkReleaseBuilds true }
+}
+
+dependencies {
+    implementation 'androidx.room:room-runtime:2.6.1'
+    annotationProcessor 'androidx.room:room-compiler:2.6.1'
 }
