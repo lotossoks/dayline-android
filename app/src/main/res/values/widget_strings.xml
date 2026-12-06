@@ -20,4 +20,6 @@
     <string name="widget_compact_name">Dayline · компактный</string>
     <string name="widget_compact_description">От одной до шести кнопок занятий</string>
     <string name="widget_compact_preview">Работа</string>
+    <string name="widget_subject_label">%1$s ▾</string>
+    <string name="widget_subject">Выбрать подкатегорию · %1$s</string>
 </resources>

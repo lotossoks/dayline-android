@@ -47,7 +47,7 @@ final class CompactWidgetChecks {
             int first = bind(host, provider);
             int second = bind(host, provider);
             configure(first, "Работа", "Отдых", "Перемещение");
-            configure(second, "Сон");
+            configure(second, "Учёба");
             AppWidgetHostView firstView = main(() -> host.createView(context, first, manager.getAppWidgetInfo(first)));
             AppWidgetHostView secondView = main(() -> host.createView(context, second, manager.getAppWidgetInfo(second)));
 
@@ -65,7 +65,7 @@ final class CompactWidgetChecks {
                 return work != null && rest != null && move != null && rest.getParent() == work.getParent()
                         && move.getParent() == work.getParent();
             }), "put all buttons on the wide row");
-            await(() -> main(() -> find(secondView, "Запустить Сон") != null
+            await(() -> main(() -> find(secondView, "Выбрать подкатегорию · Учёба") != null
                     && find(secondView, "Запустить Работа") == null), "second instance keeps its own categories");
 
             tap(firstView, "Запустить Работа");

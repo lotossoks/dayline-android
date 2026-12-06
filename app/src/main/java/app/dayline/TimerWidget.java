@@ -107,7 +107,7 @@ public class TimerWidget extends AppWidgetProvider {
         Journal journal = Journal.get(context);
         WidgetState state = journal.runInTransaction(() -> {
             JournalDao dao = journal.dao();
-            return new WidgetState(dao.categories(), dao.active(), dao.latestEventId());
+            return new WidgetState(dao.categories(), dao.active(), dao.latestEventId(), new HashSet<>(dao.typesWithSubcategories()));
         });
         AppWidgetManager manager = AppWidgetManager.getInstance(context);
         for (int id : ids) {
@@ -142,6 +142,7 @@ public class TimerWidget extends AppWidgetProvider {
         Entry active = state.active;
         Category activeCategory = active == null ? null : findCategory(state.categories, active.type);
         String activeName = active == null ? "" : activeCategory == null ? active.type : activeCategory.name;
+        if (active != null && active.subcategoryName != null) activeName += " · " + active.subcategoryName;
         views.setTextViewText(R.id.widget_status, active == null
                 ? context.getString(R.string.widget_idle)
                 : context.getString(R.string.widget_active, activeName));
@@ -170,14 +171,27 @@ public class TimerWidget extends AppWidgetProvider {
                            WidgetState state, boolean compact) {
         Entry active = state.active;
         boolean running = active != null && active.type.equals(category.type);
-        String label = compact ? category.name : context.getString(running ? R.string.widget_stop_label
-                : R.string.widget_start_label, category.name);
-        views.setTextViewText(control, label);
+        boolean pickSubject = state.typesWithSubcategories.contains(category.type);
+        String name = category.name;
+        if (running && active.subcategoryName != null) name += " · " + active.subcategoryName;
+        int label = running ? R.string.widget_stop_label : R.string.widget_start_label;
+        int description = running ? R.string.widget_stop : R.string.widget_start;
+        if (pickSubject) {
+            label = R.string.widget_subject_label;
+            description = R.string.widget_subject;
+        }
+        views.setTextViewText(control, compact ? name : context.getString(label, name));
+        views.setContentDescription(control, context.getString(description, name));
         views.setTextColor(control, running ? Ui.WHITE : Ui.GREEN);
         views.setInt(control, "setBackgroundResource", running ? R.drawable.widget_stop : R.drawable.widget_play);
-        views.setContentDescription(control, context.getString(running ? R.string.widget_stop
-                : R.string.widget_start, category.name));
         long activeId = active == null ? 0 : active.id;
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        if (pickSubject) {
+            Intent choose = SubcategoryPicker.intent(context, category.type, activeId, state.latestId)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            views.setOnClickPendingIntent(control, PendingIntent.getActivity(context, id, choose, flags));
+            return;
+        }
         Intent tap = new Intent(context, compact ? CompactTimerWidget.class : TimerWidget.class).setAction(CONTROL)
                 .setData(widgetUri(id).appendPath(category.type).appendPath(Long.toString(activeId))
                         .appendPath(Long.toString(state.latestId)).build())
@@ -185,8 +199,7 @@ public class TimerWidget extends AppWidgetProvider {
                 .putExtra(TYPE, category.type)
                 .putExtra(ACTIVE_ID, activeId)
                 .putExtra(LATEST_ID, state.latestId);
-        views.setOnClickPendingIntent(control, PendingIntent.getBroadcast(context, id, tap,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+        views.setOnClickPendingIntent(control, PendingIntent.getBroadcast(context, id, tap, flags));
     }
 
     private static Uri.Builder widgetUri(int id) {
@@ -212,8 +225,10 @@ public class TimerWidget extends AppWidgetProvider {
             if (type == null || activeId < 0 || latestId < 0) return;
             enqueue(() -> {
                 if (provider(app, id) != getClass()) return;
-                List<Category> categories = Journal.get(app).dao().categories();
-                if (selectedTypes(app, id, categories, getClass() == CompactTimerWidget.class).contains(type)) {
+                JournalDao dao = Journal.get(app).dao();
+                List<Category> categories = dao.categories();
+                if (selectedTypes(app, id, categories, getClass() == CompactTimerWidget.class).contains(type)
+                        && dao.subcategories(type).isEmpty()) {
                     Tracker.switchFromWidget(app, type, activeId, latestId, now);
                 }
                 // Also refresh stale taps when a launcher kept an older set of views.
@@ -272,11 +287,13 @@ public class TimerWidget extends AppWidgetProvider {
         final List<Category> categories;
         final Entry active;
         final long latestId;
+        final Set<String> typesWithSubcategories;
 
-        WidgetState(List<Category> categories, Entry active, long latestId) {
+        WidgetState(List<Category> categories, Entry active, long latestId, Set<String> typesWithSubcategories) {
             this.categories = categories;
             this.active = active;
             this.latestId = latestId;
+            this.typesWithSubcategories = typesWithSubcategories;
         }
     }
 }

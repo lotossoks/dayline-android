@@ -101,9 +101,19 @@ final class JournalSmoke {
         if (root == null || context.getPackageName().contentEquals(root.getPackageName())) throw new AssertionError("widget opened app");
         tap("Остановить Отдых"); await(() -> dao.active() == null, "launcher stops journal");
         tap("Настроить занятия виджета");
-        tap("Чтение"); tap("Сохранить виджет");
+        tap("Чтение"); tap("Учёба"); tap("Сохранить виджет");
         tap("Запустить Чтение");
         await(() -> dao.active() != null && "Чтение".equals(dao.category(dao.active().type).name), "custom widget choice");
         tap("Остановить Чтение"); await(() -> dao.active() == null, "stop custom category");
+
+        tap("Выбрать подкатегорию · Учёба");
+        tap("▶  Матан");
+        await(() -> dao.active() != null && "Матан".equals(dao.active().subcategoryName), "widget starts chosen subject");
+        tap("Выбрать подкатегорию · Учёба · Матан");
+        tap("▶  Микра");
+        await(() -> dao.active() != null && "Микра".equals(dao.active().subcategoryName), "widget switches subjects");
+        tap("Выбрать подкатегорию · Учёба · Микра");
+        tap("■  Микра");
+        await(() -> dao.active() == null, "widget stops chosen subject");
     }
 }
