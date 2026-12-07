@@ -16,11 +16,17 @@ import java.util.Set;
 @Dao
 public abstract class JournalDao {
     @Query("""
-            SELECT * FROM category
+            SELECT * FROM category WHERE archived=0 AND background=0
             ORDER BY CASE type WHEN 'sleep' THEN 0 WHEN 'break' THEN 1 WHEN 'move' THEN 2
                 WHEN 'work' THEN 3 ELSE 4 END, rowid
             """)
     public abstract List<Category> categories();
+
+    @Query("SELECT * FROM category ORDER BY rowid")
+    public abstract List<Category> allCategories();
+
+    @Query("SELECT * FROM category WHERE background=1 AND archived=0 ORDER BY rowid")
+    public abstract List<Category> backgroundCategories();
 
     @Query("SELECT * FROM category WHERE type = :type")
     public abstract Category category(String type);
@@ -38,7 +44,7 @@ public abstract class JournalDao {
     public abstract Subcategory subcategory(long id);
 
     @Insert abstract long insertSubcategory(Subcategory item);
-    @Query("UPDATE subcategory SET name=:name, archived=0 WHERE id=:id")
+    @Query("UPDATE subcategory SET name=:name WHERE id=:id")
     abstract void renameSubcategory(long id, String name);
     @Query("UPDATE subcategory SET archived=1 WHERE id=:id")
     public abstract void archiveSubcategory(long id);
@@ -46,9 +52,12 @@ public abstract class JournalDao {
     @Transaction
     public long saveSubcategory(String type, long id, String input) {
         String name = input.trim();
-        if (name.isEmpty() || category(type) == null) throw new IllegalArgumentException("Введите название");
+        if (name.isEmpty()) throw new IllegalArgumentException("Введите название");
+        Category parent = category(type);
+        if (parent == null || parent.archived || parent.background)
+            throw new IllegalArgumentException("Категория недоступна");
         Subcategory item = id == 0 ? new Subcategory() : subcategory(id);
-        if (item == null || (id != 0 && !item.type.equals(type))) throw new IllegalArgumentException("Подкатегория недоступна");
+        if (item == null || item.archived || (id != 0 && !item.type.equals(type))) throw new IllegalArgumentException("Подкатегория недоступна");
         for (Subcategory other : subcategories(type)) {
             if (other.id != id && other.name.equalsIgnoreCase(name)) throw new IllegalArgumentException("Такое название уже есть");
         }
@@ -62,10 +71,47 @@ public abstract class JournalDao {
     }
 
     @Upsert
-    public abstract void saveCategory(Category category);
+    abstract void upsertCategory(Category category);
 
-    @Query("SELECT * FROM event WHERE end_ts IS NULL ORDER BY id DESC LIMIT 1")
+    @Transaction
+    public void saveCategory(Category changes) {
+        Category existing = category(changes.type);
+        if (changes.archived || (existing != null && (existing.archived || existing.background != changes.background)))
+            throw new IllegalArgumentException("Категория недоступна");
+        upsertCategory(changes);
+    }
+
+    @Query("UPDATE category SET archived=1 WHERE type=:type AND archived=0")
+    abstract int markCategoryArchived(String type);
+
+    @Query("UPDATE subcategory SET archived=1 WHERE type=:type")
+    abstract void archiveChildren(String type);
+
+    @Query("UPDATE event SET end_ts=MAX(start_ts,:now), calendar_pending=1 WHERE type=:type AND end_ts IS NULL")
+    abstract void closeCategoryIntervals(String type, long now);
+
+    @Transaction
+    public boolean archiveCategory(String type, long now) {
+        if (markCategoryArchived(type) == 0) return false;
+        archiveChildren(type);
+        closeCategoryIntervals(type, now);
+        return true;
+    }
+
+    @Query("SELECT e.* FROM event e JOIN category c ON c.type=e.type WHERE e.end_ts IS NULL AND c.background=0 ORDER BY e.id DESC LIMIT 1")
     public abstract Entry active();
+
+    @Query("SELECT e.* FROM event e JOIN category c ON c.type=e.type WHERE e.end_ts IS NULL AND c.background=1 ORDER BY e.id")
+    public abstract List<Entry> activeBackgrounds();
+
+    @Query("""
+            SELECT * FROM event WHERE :from < :until AND start_ts < :until AND (end_ts IS NULL OR end_ts > :from)
+            ORDER BY start_ts DESC, id DESC
+            """)
+    public abstract List<Entry> periodEntries(long from, long until);
+
+    @Query("SELECT * FROM event WHERE end_ts IS NOT NULL ORDER BY start_ts DESC, id DESC LIMIT :limit")
+    public abstract List<Entry> recentClosed(int limit);
 
     @Query("SELECT * FROM event ORDER BY start_ts DESC, id DESC LIMIT :limit")
     public abstract List<Entry> recent(int limit);
@@ -97,10 +143,15 @@ public abstract class JournalDao {
 
     @Transaction
     public long saveClosed(long id, String type, Long subcategoryId, long start, long end, String comment) {
-        if (start <= 0 || end < start || end > System.currentTimeMillis() || category(type) == null)
+        Category target = category(type);
+        if (start <= 0 || end < start || end > System.currentTimeMillis() || target == null)
             throw new IllegalArgumentException("Проверьте категорию и время записи");
         Entry row = id == 0 ? new Entry() : entry(id);
         if (row == null || (id != 0 && row.endTs == null)) throw new IllegalArgumentException("Запись уже изменилась");
+        if (target.archived && (id == 0 || !row.type.equals(type)))
+            throw new IllegalArgumentException("Категория недоступна");
+        if (target.background && subcategoryId != null)
+            throw new IllegalArgumentException("Для фона подкатегории недоступны");
         if (subcategoryId == null && !(id != 0 && type.equals(row.type) && row.subcategoryId == null)
                 && !subcategories(type).isEmpty()) throw new IllegalArgumentException("Выберите подкатегорию");
         String name = null;
@@ -153,23 +204,25 @@ public abstract class JournalDao {
     @Query("UPDATE event SET end_ts = :now, calendar_pending = 1 WHERE id = :id")
     abstract void closeEvent(long id, long now);
 
-    @Query("""
-            SELECT e.* FROM event e JOIN category c ON c.type = e.type
-            WHERE c.role IN ('work', 'study') AND e.phase_one = 0 AND e.end_ts <= :sleepStart
-              AND NOT EXISTS (
-                  SELECT 1 FROM event s JOIN category sc ON sc.type = s.type
-                  WHERE sc.role = 'sleep' AND s.id != :sleepId AND s.start_ts <= :sleepStart
-                    AND (s.start_ts > e.start_ts OR (s.start_ts = e.start_ts AND s.id > e.id))
-              )
-            ORDER BY e.start_ts DESC, e.id DESC LIMIT 1
-            """)
-    abstract Entry dayClosingEvent(long sleepId, long sleepStart);
+    @Query("SELECT * FROM event WHERE type=:type AND end_ts IS NULL ORDER BY id DESC LIMIT 1")
+    abstract Entry activeOfType(String type);
 
-    @Query("UPDATE event SET phase_one = 1 WHERE id = :id")
-    abstract void markPhaseOne(long id);
-
-    @Insert
-    abstract void insertDraft(DayDraft draft);
+    @Transaction
+    public boolean toggleBackground(String type, long expectedId, long now) {
+        Category target = category(type);
+        if (target == null || target.archived || !target.background) return false;
+        Entry current = activeOfType(type);
+        if (expectedId != (current == null ? 0 : current.id)) return false;
+        if (current != null) {
+            closeEvent(current.id, Math.max(current.startTs, now));
+        } else {
+            Entry next = new Entry();
+            next.type = type;
+            next.startTs = now;
+            insertEvent(next);
+        }
+        return true;
+    }
 
     /**
      * -1 accepts the current timer unconditionally, 0 expects idle, and a positive ID expects
@@ -198,7 +251,7 @@ public abstract class JournalDao {
         long activeId = current == null ? 0 : current.id;
         if (expectedId != -1 && activeId != expectedId) return false;
         Category target = category(type);
-        if (target == null) return false;
+        if (target == null || target.archived || target.background) return false;
 
         Subcategory subject = subcategoryId == null ? null : subcategory(subcategoryId);
         boolean stopping = current != null && current.type.equals(type)
@@ -221,16 +274,6 @@ public abstract class JournalDao {
         if (current != null) log(JournalMetric.GAPLESS_SWITCH, now, id);
 
         if (Category.BREAK.equals(target.role)) log(JournalMetric.BREAK_START, now, id);
-        if (Category.SLEEP.equals(target.role)) {
-            Entry closing = dayClosingEvent(id, now);
-            if (closing != null) {
-                markPhaseOne(closing.id);
-                DayDraft draft = new DayDraft();
-                draft.id = closing.id;
-                insertDraft(draft);
-                log(JournalMetric.PHASE_ONE, now, closing.id);
-            }
-        }
         return true;
     }
 

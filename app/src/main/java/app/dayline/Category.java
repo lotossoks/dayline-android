@@ -17,6 +17,8 @@ public final class Category {
     @NonNull public String name = "";
     @NonNull public String role = OTHER;
     @ColumnInfo(name = "remind_break", defaultValue = "0") public boolean remindBreak;
+    @ColumnInfo(defaultValue = "0") public boolean archived;
+    @ColumnInfo(defaultValue = "0") public boolean background;
     public int color;
     @ColumnInfo(name = "calendar_title") public String calendarTitle;
 

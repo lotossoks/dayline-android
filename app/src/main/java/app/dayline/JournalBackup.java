@@ -25,7 +25,7 @@ import org.json.JSONObject;
 
 public final class JournalBackup {
     private static final String FORMAT = "dayline";
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final List<String> ROLES = Arrays.asList(Category.WORK, Category.STUDY, Category.SLEEP,
             Category.BREAK, Category.OTHER);
 
@@ -34,13 +34,14 @@ public final class JournalBackup {
     public static final class Snapshot {
         private final List<Category> categories;
         private final List<Subcategory> subjects;
-        private boolean importV2;
+        private final int version;
         private final List<Entry> events;
         private final List<JournalMetric> metrics;
         private final List<DayDraft> drafts;
 
-        private Snapshot(List<Category> categories, List<Subcategory> subjects, List<Entry> events, List<JournalMetric> metrics,
+        private Snapshot(int version, List<Category> categories, List<Subcategory> subjects, List<Entry> events, List<JournalMetric> metrics,
                          List<DayDraft> drafts) {
+            this.version = version;
             this.categories = categories;
             this.subjects = subjects;
             this.events = events;
@@ -52,7 +53,7 @@ public final class JournalBackup {
     private static Snapshot capture(Journal journal) {
         return journal.runInTransaction(() -> {
             JournalDao dao = journal.dao();
-            return new Snapshot(dao.categories(), dao.allSubcategories(), dao.recent(-1), dao.backupMetrics(), dao.backupDrafts());
+            return new Snapshot(VERSION, dao.allCategories(), dao.allSubcategories(), dao.recent(-1), dao.backupMetrics(), dao.backupDrafts());
         });
     }
 
@@ -70,6 +71,8 @@ public final class JournalBackup {
                     .name("name").value(category.name)
                     .name("role").value(category.role)
                     .name("remindBreak").value(category.remindBreak)
+                    .name("archived").value(category.archived)
+                    .name("background").value(category.background)
                     .name("color").value(category.color)
                     .name("calendarTitle").value(category.calendarTitle)
                     .endObject();
@@ -126,7 +129,7 @@ public final class JournalBackup {
         String format = null;
         long version = 0;
         long exportedAt = 0;
-        List<Category> categories = null;
+        List<JSONObject> categoryRows = null;
         List<Subcategory> subjects = null;
         List<Entry> events = null;
         List<JournalMetric> metrics = null;
@@ -143,7 +146,7 @@ public final class JournalBackup {
                 case "version" -> version = readInteger(json);
                 case "exportedAt" -> exportedAt = readInteger(json);
                 case "subcategories" -> subjects = readRows(json, JournalBackup::subject);
-                case "categories" -> categories = readRows(json, JournalBackup::category);
+                case "categories" -> categoryRows = readRows(json, row -> row);
                 case "events" -> events = readRows(json, JournalBackup::event);
                 case "metrics" -> metrics = readRows(json, JournalBackup::metric);
                 case "drafts" -> drafts = readRows(json, JournalBackup::draft);
@@ -159,12 +162,13 @@ public final class JournalBackup {
             legacyRows.put("format", format).put("version", version);
             return legacy(context, legacyRows.toString(), Math.max(now, exportedAt));
         }
-        require(version == 2 || version == VERSION, "Неподдерживаемая версия копии Dayline.");
-        require(categories != null && events != null && metrics != null && drafts != null,
+        require(version >= 2 && version <= VERSION, "Неподдерживаемая версия копии Dayline.");
+        require(categoryRows != null && events != null && metrics != null && drafts != null,
                 "В копии отсутствует обязательный раздел.");
         require(version == 2 || subjects != null, "В копии отсутствуют подкатегории.");
-        Snapshot snapshot = new Snapshot(categories, subjects == null ? new ArrayList<>() : subjects, events, metrics, drafts);
-        snapshot.importV2 = version == 2;
+        List<Category> categories = new ArrayList<>(categoryRows.size());
+        for (JSONObject row : categoryRows) categories.add(category(row, version));
+        Snapshot snapshot = new Snapshot((int) version, categories, subjects == null ? new ArrayList<>() : subjects, events, metrics, drafts);
         validateReferences(snapshot);
         return snapshot;
     }
@@ -225,13 +229,19 @@ public final class JournalBackup {
         }
     }
 
-    private static Category category(JSONObject row) throws JSONException {
+    private static Category category(JSONObject row, long version) throws JSONException {
         Category category = new Category();
         category.type = string(row, "type");
         category.name = string(row, "name");
         category.role = string(row, "role");
         category.remindBreak = row.has("remindBreak") ? row.getBoolean("remindBreak")
                 : Category.WORK.equals(category.role) || Category.STUDY.equals(category.role);
+        if (version >= 4) {
+            require(row.opt("archived") instanceof Boolean && row.opt("background") instanceof Boolean,
+                    "В копии повреждены параметры категории.");
+            category.archived = row.getBoolean("archived");
+            category.background = row.getBoolean("background");
+        }
         long color = integer(row, "color");
         require(!category.type.trim().isEmpty() && !category.name.trim().isEmpty() && ROLES.contains(category.role)
                 && color >= Integer.MIN_VALUE && color <= Integer.MAX_VALUE, "В копии повреждена категория.");
@@ -289,23 +299,25 @@ public final class JournalBackup {
     }
 
     private static void validateReferences(Snapshot snapshot) throws JSONException {
-        Set<String> types = new HashSet<>();
+        Map<String, Category> categories = new HashMap<>();
         Map<Long, Entry> events = new HashMap<>();
         Set<Long> metrics = new HashSet<>();
         Set<Long> drafts = new HashSet<>();
 
         require(!snapshot.categories.isEmpty(), "В копии нет категорий.");
         for (Category category : snapshot.categories) {
-            require(types.add(category.type), "В копии повторяется категория.");
+            require(categories.put(category.type, category) == null, "В копии повторяется категория.");
         }
         Map<Long,String> subjects = new HashMap<>();
         for (Subcategory item : snapshot.subjects) {
-            require(types.contains(item.type) && subjects.put(item.id, item.type) == null, "В копии повреждена подкатегория.");
+            Category parent = categories.get(item.type);
+            require(parent != null && !parent.background && (!parent.archived || item.archived)
+                    && subjects.put(item.id, item.type) == null, "В копии повреждена подкатегория.");
         }
         for (Entry event : snapshot.events) {
             require(event.subcategoryId == null ? event.subcategoryName == null : event.type.equals(subjects.get(event.subcategoryId))
                     && event.subcategoryName != null, "В копии повреждена подкатегория записи.");
-            require(types.contains(event.type) && events.put(event.id, event) == null,
+            require(categories.containsKey(event.type) && events.put(event.id, event) == null,
                     "В копии повреждена запись истории.");
         }
         for (JournalMetric metric : snapshot.metrics) {
@@ -356,7 +368,8 @@ public final class JournalBackup {
             JournalDao dao = journal.dao();
             dao.restoreCategories(snapshot.categories);
             dao.restoreSubcategories(snapshot.subjects);
-            if (snapshot.importV2) JournalUpgrade.seedStudy(db);
+            if (snapshot.version == 2) JournalUpgrade.seedStudy(db);
+            if (snapshot.version < 4) JournalUpgradeV4.seedOffice(db);
             dao.restoreEvents(snapshot.events);
             dao.restoreMetrics(snapshot.metrics);
             dao.restoreDrafts(snapshot.drafts);

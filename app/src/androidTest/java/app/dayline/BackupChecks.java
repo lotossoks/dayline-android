@@ -40,13 +40,25 @@ public final class BackupChecks {
             from.comment(work, "Первая строка\nВторая строка");
             from.log(JournalMetric.SNOOZE, now - 45_000, work);
             from.switchTo("sleep", work, now - 30_000);
-            from.saveDraft(work, "Незаконченная задача");
+            source.getOpenHelper().getWritableDatabase().execSQL(
+                    "UPDATE event SET phase_one=1 WHERE id=?", new Object[]{work});
+            source.getOpenHelper().getWritableDatabase().execSQL(
+                    "INSERT INTO day_draft(id,text) VALUES (?,?)", new Object[]{work, "Незаконченная задача"});
             from.calendarDone(work, 77);
             TopicRow excluded = new TopicRow();
             excluded.token = "source-token";
             excluded.text = "Приватная тема из исходной базы";
             from.insertTopic(excluded);
             long sleep = from.active().id;
+            from.archiveCategory(custom.type, now - 20_000);
+            from.toggleBackground("office", 0, now - 15_000);
+            long office = from.activeBackgrounds().get(0).id;
+            Category closed = new Category();
+            closed.type = "former";
+            closed.name = "Прошлый фон";
+            closed.background = true;
+            from.saveCategory(closed);
+            from.archiveCategory(closed.type, now - 10_000);
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             JournalBackup.write(source, out, now);
@@ -65,6 +77,9 @@ public final class BackupChecks {
             keep.text = "Приватная тема устройства";
             long topicId = into.insertTopic(keep);
 
+            JSONObject missingKind = new JSONObject(json);
+            missingKind.getJSONArray("categories").getJSONObject(0).remove("background");
+            rejects(() -> JournalBackup.read(context, bytes(missingKind.toString()), now));
             JSONObject broken = new JSONObject(json);
             JSONArray entries = broken.getJSONArray("events");
             entries.put(entries.get(0));
@@ -84,18 +99,35 @@ public final class BackupChecks {
             check(into.active() == null && into.entry(sleep).endTs == now, "backup caps running timer at snapshot time");
             check(into.entry(work).phaseOne && from.entry(work).comment.equals(into.entry(work).comment),
                     "history, phase flag and comment round-trip");
-            check("Учёба".equals(into.category(custom.type).calendarTitle), "category round-trips");
+            check("Учёба".equals(into.category(custom.type).calendarTitle) && into.category(custom.type).archived,
+                    "archived category and calendar title round-trip");
+            check(into.category("former").background && into.category("former").archived
+                    && into.backgroundCategories().size() == 1 && into.activeBackgrounds().isEmpty()
+                    && into.entry(office).endTs == now && from.activeBackgrounds().get(0).id == office,
+                    "backup preserves category kind and caps the open background only in the snapshot");
             check("Незаконченная задача".equals(into.pendingDraft().text), "draft restored");
             check(into.metricCount(JournalMetric.SNOOZE, now - 60_000, now) == 1, "raw metric restored");
             check(into.pendingCalendar().isEmpty() && into.entry(work).calendarEventId == null,
                     "restored entries remain local");
-            JSONObject v2 = new JSONObject(json);
+            JSONObject v3 = new JSONObject(json);
+            v3.put("version", 3);
+            JSONArray oldCategories = v3.getJSONArray("categories");
+            for (int i = 0; i < oldCategories.length(); i++) {
+                oldCategories.getJSONObject(i).remove("archived");
+                oldCategories.getJSONObject(i).remove("background");
+            }
+            JournalBackup.restore(target, JournalBackup.read(context, bytes(v3.toString()), now));
+            check(!into.category("office").background && into.category("office-2").background
+                    && into.backgroundCategories().size() == 1 && into.entry(office).type.equals("office")
+                    && !into.category(custom.type).archived, "v3 import preserves foreground IDs and seeds a separate office");
+            JSONObject v2 = new JSONObject(v3.toString());
             v2.put("version", 2);
             v2.remove("subcategories");
             JSONArray categories = v2.getJSONArray("categories");
             for (int i = 0; i < categories.length(); i++) categories.getJSONObject(i).remove("remindBreak");
             JournalBackup.restore(target, JournalBackup.read(context, bytes(v2.toString()), now));
             check(into.subcategories("study").size() == 5 && into.category(custom.type).remindBreak
+                    && into.backgroundCategories().size() == 1 && into.category("office-2").background
                     && !into.category("move").remindBreak, "older journal backups receive subjects and focus defaults");
             check(into.topics().size() == 1 && into.topics().get(0).id == topicId,
                     "target private queue survives replacement");
@@ -126,7 +158,8 @@ public final class BackupChecks {
             Entry work = target.dao().recent(1).get(0);
             check("work".equals(work.type) && "Отчёт\nПроверить итог".equals(work.comment),
                     "use the same legacy migration for groups, titles and descriptions");
-            check(work.endTs == now && target.dao().active() == null && target.dao().pendingCalendar().isEmpty(),
+            check(work.endTs == now && target.dao().active() == null && target.dao().pendingCalendar().isEmpty()
+                    && target.dao().backgroundCategories().size() == 1,
                     "legacy backup keeps interval and stays local");
         } finally {
             old.close();

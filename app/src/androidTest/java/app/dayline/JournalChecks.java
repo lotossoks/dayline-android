@@ -1,9 +1,10 @@
 package app.dayline;
 
 import android.content.Context;
+import androidx.sqlite.db.SupportSQLiteDatabase;
+import androidx.sqlite.db.SupportSQLiteOpenHelper;
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory;
 import app.dayline.core.Model.Snapshot;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -16,9 +17,130 @@ public final class JournalChecks {
     public static int run(Context context) throws Exception {
         JournalChecks test = new JournalChecks();
         test.migration(context);
+        test.upgradeV3(context);
         test.switches(context);
+        test.backgroundsAndArchive(context);
         test.manualAndSubjects(context);
         return test.checks;
+    }
+
+    private void upgradeV3(Context context) {
+        String name = "upgrade-v3-test.db";
+        context.deleteDatabase(name);
+        try {
+            try (Store old = new Store(context, name)) {
+                old.getWritableDatabase();
+            }
+            SupportSQLiteOpenHelper.Callback toV3 = new SupportSQLiteOpenHelper.Callback(3) {
+                @Override public void onCreate(SupportSQLiteDatabase db) { throw new AssertionError(); }
+                @Override public void onUpgrade(SupportSQLiteDatabase db, int oldVersion, int newVersion) {
+                    new LegacyJournalMigration().migrate(db);
+                    new JournalUpgrade().migrate(db);
+                }
+            };
+            try (SupportSQLiteOpenHelper helper = new FrameworkSQLiteOpenHelperFactory().create(
+                    SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(toV3).build())) {
+                SupportSQLiteDatabase db = helper.getWritableDatabase();
+                Journal.insertCategory(db, "office", "В офисе", Category.WORK, 0xff123456);
+                Journal.insertCategory(db, "office-2", "Филиал", Category.OTHER, 0xff112233);
+                db.execSQL("INSERT INTO event(id,type,start_ts,end_ts,calendar_event_id,phase_one) "
+                        + "VALUES (23,'office',100,200,32,1),(24,'office',250,NULL,NULL,0)");
+                db.execSQL("INSERT INTO day_draft(id,text) VALUES (23,'Старый черновик')");
+            }
+            Journal journal = Journal.open(context, name);
+            try {
+                JournalDao dao = journal.dao();
+                check(dao.backgroundCategories().size() == 1 && "office-3".equals(dao.backgroundCategories().get(0).type),
+                        "office receives an independent collision-safe stable ID on v3 upgrade");
+                check(!dao.category("office").background && !dao.category("office").archived
+                        && dao.active().id == 24 && dao.entry(23).calendarEventId == 32 && dao.entry(23).phaseOne
+                        && "Старый черновик".equals(dao.draft(23).text), "v3 tracking, export and draft survive upgrade");
+            } finally { journal.close(); }
+            Journal again = Journal.open(context, name);
+            try {
+                check(again.dao().backgroundCategories().size() == 1 && again.dao().category("office-3").background,
+                        "reopening keeps the seeded ID");
+            } finally { again.close(); }
+        } finally {
+            context.deleteDatabase(name);
+        }
+    }
+
+    private void backgroundsAndArchive(Context context) {
+        String name = "background-archive-test.db";
+        context.deleteDatabase(name);
+        Journal journal = Journal.open(context, name);
+        try {
+            JournalDao dao = journal.dao();
+            long now = System.currentTimeMillis() - 60_000;
+            check(dao.backgroundCategories().size() == 1 && "В офисе".equals(dao.category("office").name)
+                    && dao.category("office").background && dao.allCategories().size() == 6,
+                    "fresh office sits outside the five foreground categories");
+            Category remote = new Category();
+            remote.type = "remote";
+            remote.name = "На связи";
+            remote.background = true;
+            remote.role = Category.BREAK;
+            dao.saveCategory(remote);
+            check(dao.toggleBackground("office", 0, now) && dao.active() == null && dao.firstTrackedId() == 0,
+                    "background can start before any foreground tracking");
+            long office = dao.activeBackgrounds().get(0).id;
+            check(!dao.toggleBackground("office", 0, now) && !dao.toggleBackground("office", -1, now)
+                    && !dao.toggleBackground("work", 0, now) && !dao.switchTo("office", 0, now),
+                    "commands reject wrong mode and stale ID");
+            dao.switchTo("work", 0, now + 10);
+            long work = dao.active().id;
+            check(dao.toggleBackground("remote", 0, now + 20) && dao.activeBackgrounds().size() == 2
+                    && dao.active().id == work && dao.lastBreakStart() == null && dao.firstTrackedId() == work,
+                    "parallel background activities leave the foreground and break clock alone");
+            check(!dao.toggleBackground("remote", office, now + 25), "one background cannot stop another");
+            long subject = dao.saveSubcategory("work", 0, "Планирование");
+            long earlier = dao.saveClosed(0, "work", subject, now - 100, now, "История");
+            dao.bindCalendar(earlier, 9, "example");
+            dao.acknowledgeExport(dao.entry(earlier), 42);
+            long closedOffice = dao.saveClosed(0, "office", now - 20, now + 1, "Прибытие");
+            check(dao.periodEntries(now, now + 15).size() == 3 && dao.periodEntries(now + 15, now + 20).size() == 2
+                    && dao.recentClosed(2).size() == 2 && dao.recentClosed(1).get(0).id == closedOffice,
+                    "period intersection and closed-row pagination include both kinds");
+            check(dao.periodEntries(now + 15, now + 15).isEmpty(), "empty period contains no intervals");
+            Category staleWork = dao.category("work");
+            check(dao.archiveCategory("work", now + 40) && !dao.archiveCategory("work", now + 41)
+                    && dao.active() == null && dao.entry(work).endTs == now + 40 && dao.entry(work).calendarPending == 1
+                    && dao.activeBackgrounds().size() == 2, "archive closes the running foreground only");
+            check(dao.category("work").archived && dao.subcategory(subject).archived && dao.subcategories("work").isEmpty()
+                    && dao.categories().size() == 4 && dao.entry(earlier).calendarPending == 0
+                    && dao.entry(earlier).calendarEventId == 42 && dao.removals().isEmpty(),
+                    "archive hides the category and its children while retaining exported history");
+            check(!dao.switchTo("work", 0, now + 42), "a stale widget cannot select an archived category");
+            dao.saveClosed(earlier, "work", subject, now - 100, now, "Правка архива");
+            check("Правка архива".equals(dao.entry(earlier).comment) && "Планирование".equals(dao.entry(earlier).subcategoryName),
+                    "historical entries can retain their archived category and subject");
+            rejects(() -> dao.saveCategory(staleWork));
+            rejects(() -> dao.saveClosed(0, "work", null, now, now + 10, ""));
+            rejects(() -> dao.saveClosed(closedOffice, "work", subject, now, now + 10, ""));
+            rejects(() -> dao.saveSubcategory("work", 0, "Новая"));
+            rejects(() -> dao.saveSubcategory("office", 0, "Новая"));
+            rejects(() -> dao.saveClosed(0, "office", subject, now, now + 10, ""));
+            check(dao.toggleBackground("office", office, now + 45) && dao.entry(office).endTs == now + 45
+                    && dao.entry(office).calendarPending == 1 && dao.activeBackgrounds().size() == 1,
+                    "stopping a background exports only its own interval");
+            check(dao.archiveCategory("remote", now + 50) && dao.activeBackgrounds().isEmpty()
+                    && dao.backgroundCategories().size() == 1 && !dao.toggleBackground("remote", 0, now + 60)
+                    && dao.backupMetrics().size() == 1, "background archive closes only the selected interval without metrics");
+        } finally {
+            journal.close();
+            context.deleteDatabase(name);
+        }
+    }
+
+    private void rejects(Runnable write) {
+        try {
+            write.run();
+        } catch (IllegalArgumentException expected) {
+            checks++;
+            return;
+        }
+        throw new AssertionError("Accepted an unavailable category or subcategory");
     }
 
     private void manualAndSubjects(Context context) throws Exception {
@@ -60,7 +182,11 @@ public final class JournalChecks {
             dao.switchTo("work",0,now+3000);
             long work = dao.active().id;
             dao.switchTo("sleep",work,now+4000);
-            dao.saveDraft(work, "Из черновика");
+            // A draft created by an earlier release must survive editing and backup.
+            journal.getOpenHelper().getWritableDatabase().execSQL(
+                    "UPDATE event SET phase_one=1 WHERE id=?", new Object[]{work});
+            journal.getOpenHelper().getWritableDatabase().execSQL(
+                    "INSERT INTO day_draft(id,text) VALUES (?,?)", new Object[]{work, "Из черновика"});
             dao.deleteClosed(work);
             check(dao.entry(work) == null && dao.draft(work).detachedEnd == now+4000, "independent daily draft retained");
             java.io.ByteArrayOutputStream file = new java.io.ByteArrayOutputStream();
@@ -101,6 +227,7 @@ public final class JournalChecks {
             try {
                 JournalDao dao = journal.dao();
                 check(dao.categories().size() == 6, "retain all legacy groups and add missing defaults");
+                check(dao.backgroundCategories().size() == 1, "seed office for legacy installations");
                 check(dao.category("work").color == 0xff216b58, "retain legacy group color");
                 check(dao.category("sleep") != null && dao.category("move") != null, "stable default IDs");
                 check(dao.active() == null && dao.recent(10).size() == 4, "keep all intervals and start idle");
@@ -167,10 +294,10 @@ public final class JournalChecks {
             check(dao.runningSinceBreak(MORNING + 125_000) == 5000, "compute elapsed time from raw break");
             check(dao.switchTo("move", breakId, MORNING + 130_000), "switch to movement");
             check(dao.switchTo("sleep", -1, MORNING + 140_000), "switch to sleep through an intervening activity");
-            check(!dao.entry(work).phaseOne && dao.entry(seminar).phaseOne,
-                    "phase one marks only the most recent work or study");
-            check(dao.pendingDraft().id == seminar && dao.pendingDraft().text.isEmpty(),
-                    "create the matching persistent draft");
+            check(!dao.entry(work).phaseOne && !dao.entry(seminar).phaseOne
+                    && dao.pendingDraft() == null, "sleep does not mark work or create a draft");
+            check(dao.metricCount(JournalMetric.PHASE_ONE, MORNING, Long.MAX_VALUE) == 0,
+                    "sleep does not create a day-closing metric");
 
             dao.comment(seminar, "Подготовить заметки");
             check("Подготовить заметки".equals(dao.entry(seminar).comment), "comment a closed entry");
@@ -191,20 +318,9 @@ public final class JournalChecks {
                     "same type stops even at the same millisecond");
             check(!dao.switchTo("work", 0, 0, MORNING + 140_000), "reject an older idle widget frame");
             check(dao.switchTo("sleep", 0, dao.latestEventId(), MORNING + 140_000), "restart immediately");
-            check(dao.openDrafts().size() == 1 && !dao.entry(work).phaseOne,
-                    "restarting sleep cannot mark earlier work");
             check(dao.switchTo("work", -1, MORNING + 141_000), "start work after the previous sleep");
-            long nextWork = dao.active().id;
-            check(dao.switchTo("sleep", -1, MORNING + 146_000), "mark another work period");
-            check(dao.openDrafts().size() == 2 && dao.pendingDraft().id == nextWork, "retain older drafts");
-            LocalDate day = LocalDate.of(2026, 1, 1);
-            check(dao.phaseOneDayFraction(day, day.plusDays(2), ZoneOffset.UTC) == 0.5,
-                    "multiple marks on one day count once");
-            dao.saveDraft(nextWork, "Доделать отчёт");
-            dao.finishDraft(nextWork);
-            dao.saveDraft(nextWork, "Запоздалое изменение");
-            check(dao.pendingDraft().id == seminar && dao.draft(nextWork).state == 1
-                    && "Доделать отчёт".equals(dao.draft(nextWork).text), "finished draft cannot be overwritten");
+            check(dao.switchTo("sleep", -1, MORNING + 146_000) && dao.openDrafts().isEmpty(),
+                    "repeated sleep leaves the journal free of new drafts");
 
             long sleep = dao.active().id;
             competingSwitches(dao, sleep);
