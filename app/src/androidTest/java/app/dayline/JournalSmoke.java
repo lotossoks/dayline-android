@@ -149,9 +149,11 @@ final class JournalSmoke {
         String name = "Метро " + SystemClock.elapsedRealtime();
         enter("Название", name);
         tap("Сохранить");
-        await(() -> find(name) != null, "custom subject saved and visible");
+        await(() -> find(name) != null && find("Добавить подкатегорию") != null, "custom subject saved and visible");
         tap("Назад");
+        await(() -> find("Категория") != null, "returned to category settings");
         tap("Назад");
+        await(() -> find("Добавить категорию") != null, "returned to category list");
         tap("Назад");
         tap("Сегодня");
         tap("Выбрать подкатегорию · Перемещение");
@@ -172,7 +174,24 @@ final class JournalSmoke {
         long work = dao.active().id;
         tap("Статистика");
         tap("Неделя");
-        await(() -> find("В офисе") != null, "ongoing office in weekly statistics");
+        await(() -> {
+            if (find("В офисе") != null) return true;
+            AccessibilityNodeInfo list = scrollable(test.getUiAutomation().getRootInActiveWindow());
+            if (list != null) list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            return false;
+        }, "ongoing office in weekly statistics");
+        tap("Предыдущая неделя");
+        tap("Настройки");
+        tap("Статистика");
+        await(() -> {
+            AccessibilityNodeInfo next = find("Следующая неделя");
+            return next != null && next.isEnabled();
+        }, "previous week survives switching tabs");
+        tap("Следующая неделя");
+        await(() -> {
+            AccessibilityNodeInfo next = find("Следующая неделя");
+            return next != null && !next.isEnabled();
+        }, "one week forward returns to the current week");
         tap("День");
         await(() -> find("Работа") != null, "work in daily statistics");
         tap("Сегодня");
@@ -180,6 +199,68 @@ final class JournalSmoke {
         await(() -> dao.entry(office).endTs != null && dao.active().id == work, "closing background keeps work running");
         tap("Остановить Работа");
         await(() -> dao.entry(work).endTs != null && dao.activeBackgrounds().isEmpty(), "overlap recorded separately");
+        tap("Статистика");
+        tap("Неделя");
+        tap("Предыдущая неделя");
+        open();
+        tap("Статистика");
+        await(() -> {
+            AccessibilityNodeInfo next = find("Следующий день");
+            return next != null && !next.isEnabled();
+        }, "a fresh task starts at today");
+        tap("Сегодня");
+        addManualBackground();
+    }
+
+    private void addManualBackground() {
+        String name = "Командировка " + SystemClock.elapsedRealtime();
+        String note = "Выезд в филиал";
+        tapReachable("Добавить запись");
+        tap("Фоновая отметка");
+        tap("Выберите отметку");
+        tap("В офисе");
+        LocalDate day = LocalDate.now().minusDays(1);
+        String today = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT));
+        pick("Дата начала, " + today, DatePicker.class, p -> p.updateDate(day.getYear(), day.getMonthValue() - 1, day.getDayOfMonth()));
+        pick("Дата окончания, " + today, DatePicker.class, p -> p.updateDate(day.getYear(), day.getMonthValue() - 1, day.getDayOfMonth()));
+        pick("Время начала", TimePicker.class, p -> { p.setHour(9); p.setMinute(0); });
+        pick("Время окончания", TimePicker.class, p -> { p.setHour(10); p.setMinute(0); });
+        enter("Комментарий", note);
+        tapReachable("В офисе");
+        tap("Создать отметку…");
+        tap("Назад");
+        await(() -> find("В офисе") != null, "cancel preserves selected mark");
+        tap("В офисе");
+        tap("Создать отметку…");
+        enter("Название отметки", name);
+        tapReachable("Сохранить");
+        await(() -> find(name) != null && find("Фоновая отметка") != null, "new mark selected in the original editor");
+        tapReachable("Сохранить");
+        long start = day.atTime(9, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        await(() -> dao.recent(100).stream().anyMatch(e -> note.equals(e.comment)
+                && e.startTs == start && e.endTs == start + 3_600_000
+                && name.equals(dao.category(e.type).name)), "manual mark retained exact draft times and comment");
+        Entry saved = dao.recent(100).stream().filter(e -> note.equals(e.comment)
+                && name.equals(dao.category(e.type).name)).findFirst().orElseThrow();
+        boolean calendar = SyncWork.prefs(context).contains("calendarId");
+        if (calendar) await(() -> dao.entry(saved.id).calendarEventId != null, "initial calendar event published");
+        tap("Настройки");
+        tap("Фоновые отметки");
+        tap(name);
+        tapReachable("Палитра");
+        tap("Фиолетовый");
+        tapReachable("Сохранить");
+        await(() -> dao.category(saved.type).color == 0xff8757a5, "palette saves the selected color");
+        if (calendar) {
+            var uri = android.content.ContentUris.withAppendedId(android.provider.CalendarContract.Events.CONTENT_URI,
+                    dao.entry(saved.id).calendarEventId);
+            await(() -> {
+                try (var row = context.getContentResolver().query(uri,
+                        new String[]{android.provider.CalendarContract.Events.EVENT_COLOR}, null, null, null)) {
+                    return row != null && row.moveToFirst() && row.getInt(0) == 0xff8757a5;
+                }
+            }, "saving the palette in Settings recolors the existing Calendar event");
+        }
     }
 
     void runEditor() {
@@ -268,7 +349,8 @@ final class JournalSmoke {
         tap("Добавить категорию");
         enter("Название категории", "Чтение");
         tap("Сохранить");
-        await(() -> dao.categories().stream().anyMatch(category -> category.name.equals("Чтение")), "custom category saved");
+        await(() -> find("Добавить категорию") != null && dao.categories().stream()
+                .anyMatch(category -> category.name.equals("Чтение")), "custom category saved and list opened");
         tap("Назад");
         tapReachable("Добавить виджет на рабочий стол");
         tap("Добавить полный виджет");

@@ -19,6 +19,16 @@ public final class CategoryEditorActivity extends JournalActivity {
             Category.BREAK, Category.SLEEP);
     private static final String[] ROLE_LABELS = {"Обычная активность", "Работа", "Учёба", "Перерыв", "Сон"};
 
+    private record Swatch(String name, int rgb) {
+        @Override public String toString() { return name; }
+    }
+    private static final Swatch[] PALETTE = {
+            new Swatch("Зелёный", 0xff216b58), new Swatch("Синий", 0xff3978ae),
+            new Swatch("Фиолетовый", 0xff8757a5), new Swatch("Оранжевый", 0xffce7438),
+            new Swatch("Красный", 0xffbb4b4a), new Swatch("Бирюзовый", 0xff258d8c),
+            new Swatch("Розовый", 0xffc4648c), new Swatch("Серый", 0xff667782)
+    };
+
     private String type;
     private boolean fresh, marks;
     private EditText name, calendarTitle, color;
@@ -75,8 +85,12 @@ public final class CategoryEditorActivity extends JournalActivity {
         add(form, name, 4);
         add(form, label(this, "Название в календаре"), 12);
         add(form, calendarTitle, 4);
-        add(form, label(this, "Цвет в календаре · #RRGGBB"), 12);
-        add(form, color, 4);
+        add(form, label(this, "Цвет в календаре"), 12);
+        LinearLayout colors = row(this);
+        weight(colors, color);
+        colors.addView(button(this, "Палитра", false, this::pickColor));
+        add(form, colors, 4);
+        if (!fresh) add(form, label(this, "Новый цвет применится к событиям за сегодня и 6 предыдущих дней."), 4);
         if (!marks) addRoleSettings(form, category);
         save = button(this, "Сохранить", true, this::saveCategory);
         save.setEnabled(pending == null);
@@ -90,6 +104,25 @@ public final class CategoryEditorActivity extends JournalActivity {
             add(body, remove, 18);
             if (draft != null && draft.getBoolean("confirm") && pending == null) confirmDelete(category.name);
         }
+    }
+
+    private void pickColor() {
+        ArrayAdapter<Swatch> choices = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, PALETTE) {
+            @Override public View getView(int position, View recycled, android.view.ViewGroup parent) {
+                TextView label = (TextView) super.getView(position, recycled, parent);
+                int size = dp(CategoryEditorActivity.this, 20);
+                var dot = bg(PALETTE[position].rgb, 0, 10, CategoryEditorActivity.this);
+                dot.setBounds(0, 0, size, size);
+                label.setCompoundDrawablesRelative(dot, null, null, null);
+                label.setCompoundDrawablePadding(dp(CategoryEditorActivity.this, 12));
+                return label;
+            }
+        };
+        new AlertDialog.Builder(this).setTitle("Цвет в календаре")
+                .setAdapter(choices, (dialog, which) -> {
+                    color.setText(String.format(Locale.ROOT, "#%06X", PALETTE[which].rgb & 0xffffff));
+                    color.setError(null);
+                }).setNegativeButton("Отмена", null).show();
     }
 
     private String restored(String key, String fallback) {
@@ -156,7 +189,7 @@ public final class CategoryEditorActivity extends JournalActivity {
         var context = getApplicationContext();
         awaitWrite(CompletableFuture.runAsync(() -> {
             Journal db = Journal.get(context);
-            db.runInTransaction(() -> {
+            boolean updateCalendar = db.runInTransaction(() -> {
                 JournalDao dao = db.dao();
                 Category current = dao.category(change.type);
                 if (!fresh && (current == null || current.archived)) throw new IllegalArgumentException("Этот вариант уже удалён");
@@ -165,8 +198,9 @@ public final class CategoryEditorActivity extends JournalActivity {
                     if (!other.type.equals(change.type) && other.name.equalsIgnoreCase(change.name))
                         throw new IllegalArgumentException("Такое название уже есть");
                 }
-                dao.saveCategory(change);
+                return dao.saveCategory(change);
             });
+            if (updateCalendar) SyncWork.calendar(context);
             Tracker.notifyViews(context);
             Breaks.refresh(context);
         }));
@@ -198,6 +232,7 @@ public final class CategoryEditorActivity extends JournalActivity {
             if (isDestroyed() || isFinishing()) return;
             pending = null;
             if (failure == null) {
+                if (fresh) setResult(RESULT_OK, new Intent().putExtra(TYPE, type));
                 finish();
                 return;
             }

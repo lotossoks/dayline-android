@@ -622,6 +622,7 @@ public final class MainActivity extends Activity {
         private final TextView name;
         private final TextView range;
         private final TextView comment;
+        private final TextView duration;
         private final ImageButton edit;
         private Entry entry;
 
@@ -634,6 +635,9 @@ public final class MainActivity extends Activity {
             comment = text(MainActivity.this, "", 15, INK, false);
             LinearLayout titleRow = row(MainActivity.this);
             weight(titleRow, name);
+            duration = text(MainActivity.this, "", 14, MUTED, true);
+            pad(duration, 6, 0);
+            titleRow.addView(duration);
             edit = iconAction(R.drawable.ic_edit, "Изменить запись", () -> editEntry(entry.id));
             titleRow.addView(edit);
             add(box, titleRow, 0);
@@ -650,6 +654,11 @@ public final class MainActivity extends Activity {
                     ? category : category + " · " + entry.subcategoryName;
             Category owner = categoriesByType.get(entry.type);
             name.setText(owner != null && owner.background ? title + " · Фон" : title);
+            android.graphics.drawable.GradientDrawable dot = bg(owner == null ? MUTED : owner.color, 0, 4, MainActivity.this);
+            dot.setBounds(0, 0, dp(MainActivity.this, 8), dp(MainActivity.this, 8));
+            name.setCompoundDrawablesRelative(dot, null, null, null);
+            name.setCompoundDrawablePadding(dp(MainActivity.this, 8));
+            duration.setText(durationLabel(entry.endTs - entry.startTs));
             ZoneId zone = ZoneId.systemDefault();
             var start = Instant.ofEpochMilli(entry.startTs).atZone(zone);
             var end = Instant.ofEpochMilli(entry.endTs).atZone(zone);

@@ -5,6 +5,7 @@ import androidx.room.Insert;
 import androidx.room.Query;
 import androidx.room.Transaction;
 import androidx.room.Upsert;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -73,13 +74,38 @@ public abstract class JournalDao {
     @Upsert
     abstract void upsertCategory(Category category);
 
+    public boolean saveCategory(Category changes) {
+        return saveCategory(changes, Clock.systemDefaultZone());
+    }
+
     @Transaction
-    public void saveCategory(Category changes) {
+    boolean saveCategory(Category changes, Clock clock) {
         Category existing = category(changes.type);
         if (changes.archived || (existing != null && (existing.archived || existing.background != changes.background)))
             throw new IllegalArgumentException("Категория недоступна");
         upsertCategory(changes);
+        if (existing == null || existing.color == changes.color) return false;
+        LocalDate today = LocalDate.now(clock);
+        long from = today.minusDays(6).atStartOfDay(clock.getZone()).toInstant().toEpochMilli();
+        long until = today.plusDays(1).atStartOfDay(clock.getZone()).toInstant().toEpochMilli();
+        return queueCalendarColors(changes.type, changes.color, from, until) > 0;
     }
+
+    // A bound first export can be in flight while the category changes. Its color intent
+    // becomes deliverable only after the provider ID has been acknowledged.
+    @Query("""
+            UPDATE event SET calendar_color_pending=:color
+            WHERE type=:type AND calendar_target IS NOT NULL AND calendar_account IS NOT NULL
+                AND (calendar_event_id IS NOT NULL OR calendar_pending=1)
+                AND start_ts < :until AND (end_ts > :from OR (end_ts = start_ts AND start_ts = :from))
+            """)
+    abstract int queueCalendarColors(String type, int color, long from, long until);
+
+    @Query("SELECT * FROM event WHERE calendar_color_pending IS NOT NULL AND calendar_event_id IS NOT NULL ORDER BY id")
+    abstract List<Entry> pendingCalendarColors();
+
+    @Query("UPDATE event SET calendar_color_pending=NULL WHERE id=:id AND type=:type AND calendar_color_pending=:color")
+    abstract void finishCalendarColor(long id, String type, int color);
 
     @Query("UPDATE category SET archived=1 WHERE type=:type AND archived=0")
     abstract int markCategoryArchived(String type);
@@ -154,7 +180,7 @@ public abstract class JournalDao {
         return id;
     }
 
-    @Query("UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL THEN 1 ELSE calendar_pending END WHERE id=:id AND end_ts IS NOT NULL")
+    @Query("UPDATE event SET calendar_color_pending=CASE WHEN type=:type THEN calendar_color_pending ELSE NULL END, type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL THEN 1 ELSE calendar_pending END WHERE id=:id AND end_ts IS NOT NULL")
     abstract void editClosed(long id, String type, Long subject, String name, long start, long end, String comment);
 
     @Transaction

@@ -13,6 +13,7 @@ final class JournalUpgradeV4 extends Migration {
     @Override public void migrate(@NonNull SupportSQLiteDatabase db) {
         db.execSQL("ALTER TABLE category ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
         db.execSQL("ALTER TABLE category ADD COLUMN background INTEGER NOT NULL DEFAULT 0");
+        db.execSQL("ALTER TABLE event ADD COLUMN calendar_color_pending INTEGER");
         db.execSQL("CREATE TABLE foreground_revision (singleton INTEGER NOT NULL PRIMARY KEY, revision INTEGER NOT NULL)");
         initializeRevision(db);
         seedOffice(db);

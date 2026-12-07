@@ -35,6 +35,8 @@ public final class StatsActivity extends JournalActivity {
     private Period shown;
     private int request;
     private int restoreScroll;
+    private boolean compact;
+    private ScrollView scroll;
     private LinearLayout modes, results;
     private TextView previous, next, dateLabel, current;
     private final BroadcastReceiver changes = new BroadcastReceiver() {
@@ -47,16 +49,35 @@ public final class StatsActivity extends JournalActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (state != null) {
-            week = state.getBoolean("week");
-            if (state.containsKey("date")) pinnedDate = LocalDate.ofEpochDay(state.getLong("date"));
-            restoreScroll = state.getInt("scroll");
+        Bundle period = state == null ? Navigation.statisticsPeriod(this) : state;
+        if (period != null) {
+            week = period.getBoolean("week");
+            if (period.containsKey("date")) pinnedDate = LocalDate.ofEpochDay(period.getLong("date"));
         }
-        page("Статистика");
+        if (state != null) restoreScroll = state.getInt("scroll");
+
+        LinearLayout root = column(this);
+        root.setBackgroundColor(BG);
+        var config = getResources().getConfiguration();
+        compact = config.screenHeightDp < 480;
+        if (!compact) {
+            TextView title = text(this, "Статистика", 26, INK, true);
+            pad(title, 18, 10);
+            add(root, title, 0);
+        }
+        // Keep the filters outside the scroll view. On a wide, short screen they share one row.
+        boolean singleRow = compact && config.screenWidthDp >= 540 * config.fontScale;
+        LinearLayout controls = singleRow ? row(this) : column(this);
+        pad(controls, 16, compact ? 2 : 4);
+        add(root, controls, 0);
         modes = row(this);
         modes.setBackground(bg(MINT, 0, 16, this));
         pad(modes, 3, 3);
-        add(body, modes, 2);
+        if (singleRow) {
+            controls.addView(modes, new LinearLayout.LayoutParams(dp(this, 180 * config.fontScale), -2));
+        } else {
+            add(controls, modes, 0);
+        }
         drawModes();
 
         LinearLayout dates = row(this);
@@ -66,12 +87,29 @@ public final class StatsActivity extends JournalActivity {
         pad(dateLabel, 6, 0);
         weight(dates, dateLabel);
         next = arrow(dates, "›", 1);
-        add(body, dates, 12);
-        current = button(this, "", false, () -> { pinnedDate = null; refresh(); });
-        add(body, current, 6);
-
+        current = button(this, "", false, () -> { pinnedDate = null; changePeriod(); });
+        if (singleRow) {
+            LinearLayout.LayoutParams fill = new LinearLayout.LayoutParams(0, -2, 1);
+            fill.leftMargin = dp(this, 8);
+            controls.addView(dates, fill);
+        } else {
+            add(controls, dates, compact ? 2 : 8);
+        }
+        if (compact) {
+            current.setText("↺");
+            current.setTextSize(22);
+            pad(current, 0, 0);
+            dates.addView(current, new LinearLayout.LayoutParams(dp(this, 48), -2));
+        } else {
+            add(controls, current, 4);
+        }
+        scroll = new ScrollView(this);
         results = column(this);
-        add(body, results, 14);
+        pad(results, 16, 10);
+        scroll.addView(results);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        add(root, Navigation.bar(this), 0);
+        setContentView(root);
     }
 
     private TextView arrow(LinearLayout dates, String glyph, int direction) {
@@ -86,6 +124,8 @@ public final class StatsActivity extends JournalActivity {
         modes.removeAllViews();
         TextView day = button(this, "День", !week, () -> selectMode(false));
         TextView sevenDays = button(this, "Неделя", week, () -> selectMode(true));
+        pad(day, 6, 8);
+        pad(sevenDays, 6, 8);
         day.setSelected(!week);
         sevenDays.setSelected(week);
         weight(modes, day);
@@ -96,7 +136,7 @@ public final class StatsActivity extends JournalActivity {
         if (week == useWeek) return;
         week = useWeek;
         drawModes();
-        refresh();
+        changePeriod();
     }
 
     private void move(int direction) {
@@ -106,7 +146,20 @@ public final class StatsActivity extends JournalActivity {
         boolean reachesCurrent = week ? !TimeMath.monday(target).isBefore(TimeMath.monday(today))
                 : !target.isBefore(today);
         pinnedDate = reachesCurrent ? null : target;
+        changePeriod();
+    }
+
+    private void changePeriod() {
+        Bundle period = new Bundle();
+        savePeriod(period);
+        Navigation.rememberStatisticsPeriod(this, period);
+        scroll.scrollTo(0, 0);
         refresh();
+    }
+
+    private void savePeriod(Bundle period) {
+        period.putBoolean("week", week);
+        if (pinnedDate != null) period.putLong("date", pinnedDate.toEpochDay());
     }
 
     @Override protected void onResume() {
@@ -138,11 +191,8 @@ public final class StatsActivity extends JournalActivity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        state.putBoolean("week", week);
-        if (pinnedDate != null) state.putLong("date", pinnedDate.toEpochDay());
-        if (body.getParent() instanceof ScrollView scroll) {
-            state.putInt("scroll", restoreScroll > 0 ? restoreScroll : scroll.getScrollY());
-        }
+        savePeriod(state);
+        state.putInt("scroll", restoreScroll > 0 ? restoreScroll : scroll.getScrollY());
     }
 
     private void refresh() {
@@ -157,7 +207,7 @@ public final class StatsActivity extends JournalActivity {
         next.setEnabled(period.last().isBefore(today));
         next.setAlpha(next.isEnabled() ? 1f : .4f);
         String jump = week ? "К текущей неделе" : "К сегодняшнему дню";
-        current.setText(jump);
+        if (!compact) current.setText(jump);
         current.setContentDescription(jump);
         current.setVisibility(isCurrent ? View.GONE : View.VISIBLE);
         if (!period.equals(shown)) {
@@ -211,13 +261,13 @@ public final class StatsActivity extends JournalActivity {
     private void show(Data data) {
         results.removeAllViews();
         LinearLayout total = card(this);
-        add(total, text(this, "Учтено времени", 15, MUTED, true), 0);
-        add(total, text(this, duration(data.report.tracked()), 32, INK, true), 6);
+        add(total, text(this, "Время основных занятий", 15, MUTED, true), 0);
+        add(total, text(this, durationLabel(data.report.tracked()), 32, INK, true), 6);
         add(results, total, 0);
 
         showCategories(data, false);
         showCategories(data, true);
-        if (restoreScroll > 0 && body.getParent() instanceof ScrollView scroll) {
+        if (restoreScroll > 0) {
             int y = restoreScroll;
             restoreScroll = 0;
             scroll.post(() -> scroll.scrollTo(0, y));
@@ -238,7 +288,7 @@ public final class StatsActivity extends JournalActivity {
             empty = false;
             LinearLayout line = row(this);
             weight(line, text(this, category.name, 16, INK, true));
-            TextView value = text(this, duration(time.millis()), 15, INK, true);
+            TextView value = text(this, durationLabel(time.millis()), 15, INK, true);
             pad(value, 4, 0);
             line.addView(value);
             add(section, line, 17);
@@ -253,7 +303,7 @@ public final class StatsActivity extends JournalActivity {
                 LinearLayout detail = row(this);
                 pad(detail, 8, 0);
                 weight(detail, label(this, subject.name() == null ? "Без подкатегории" : subject.name()));
-                detail.addView(label(this, duration(subject.millis())));
+                detail.addView(label(this, durationLabel(subject.millis())));
                 add(section, detail, 7);
             }
         }
@@ -261,12 +311,4 @@ public final class StatsActivity extends JournalActivity {
         add(results, section, 12);
     }
 
-    private static String duration(long millis) {
-        if (millis == 0) return "0 мин";
-        long minutes = millis / 60_000;
-        if (minutes == 0) return "< 1 мин";
-        if (minutes < 60) return minutes + " мин";
-        long remaining = minutes % 60;
-        return (minutes / 60) + " ч" + (remaining == 0 ? "" : " " + remaining + " мин");
-    }
 }

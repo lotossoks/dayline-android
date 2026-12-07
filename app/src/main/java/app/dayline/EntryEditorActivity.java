@@ -35,6 +35,8 @@ import static app.dayline.Ui.*;
 
 public final class EntryEditorActivity extends JournalActivity {
     static final String ENTRY_ID = "entryId";
+    private static final int CREATE_MARK = 1;
+    private static final String CREATE_MARK_LABEL = "Создать отметку…";
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT);
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
     private ZoneId zone;
@@ -42,6 +44,7 @@ public final class EntryEditorActivity extends JournalActivity {
     private Entry original;
     private Bundle draft;
     private String type;
+    private int loadRequest;
     private Long subjectId;
     private int subjectRequest;
     private boolean subjectRequired;
@@ -72,10 +75,12 @@ public final class EntryEditorActivity extends JournalActivity {
     }
 
     private void load() {
+        int request = ++loadRequest;
         background(() -> {
             JournalDao dao = Journal.get(this).dao();
             return new Data(dao.allCategories(), id == 0 ? null : dao.entry(id));
         }, data -> {
+            if (request != loadRequest) return;
             original = data.entry();
             if (id != 0 && (original == null || original.endTs == null)) {
                 message("Эта запись больше недоступна для изменения");
@@ -84,6 +89,7 @@ public final class EntryEditorActivity extends JournalActivity {
                 showForm(data.categories());
             }
         }, failure -> {
+            if (request != loadRequest) return;
             body.removeAllViews();
             add(body, button(this, "Повторить загрузку записи", false, this::load), 0);
         });
@@ -179,11 +185,22 @@ public final class EntryEditorActivity extends JournalActivity {
             subjectId = null;
             selected = 0;
         }
+        if (mark && types.size() == 1) {
+            add(categoryRow, button(this, CREATE_MARK_LABEL, false, this::createMark), 2);
+            loadSubjects();
+            return;
+        }
+        if (mark) names.add(CREATE_MARK_LABEL);
         Spinner field = spinner(names);
         field.setSelection(selected);
         add(categoryRow, field, 2);
         field.setOnItemSelectedListener(onSelect(position -> {
             if (field.getParent() != categoryRow) return;
+            if (position == types.size()) {
+                field.setSelection(Math.max(0, types.indexOf(type)));
+                createMark();
+                return;
+            }
             String next = types.get(position);
             if (Objects.equals(type, next)) return;
             error.setVisibility(View.GONE);
@@ -193,9 +210,33 @@ public final class EntryEditorActivity extends JournalActivity {
         }));
         if (types.size() == 1) {
             field.setEnabled(false);
-            add(categoryRow, label(this, mark ? "Добавьте фоновую отметку в настройках." : "Добавьте категорию в настройках."), 4);
+            add(categoryRow, label(this, "Добавьте категорию в настройках."), 4);
         }
         loadSubjects();
+    }
+
+    private void createMark() {
+        startActivityForResult(new Intent(this, CategoryEditorActivity.class)
+                .putExtra(CategorySettingsActivity.MARKS, true), CREATE_MARK);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != CREATE_MARK || result != RESULT_OK || data == null) return;
+        String created = data.getStringExtra(CategoryEditorActivity.TYPE);
+        if (created == null) return;
+        captureDraft();
+        if (draft == null) {
+            draft = new Bundle();
+            draft.putString("zone", zone.getId());
+        }
+        draft.putString("type", created);
+        draft.putBoolean("mark", true);
+        draft.remove("subject");
+        // A recreation can deliver the child result before the first database read finishes.
+        comment = null;
+        body.removeAllViews();
+        load();
     }
 
     private Spinner spinner(List<String> names) {
@@ -438,8 +479,7 @@ public final class EntryEditorActivity extends JournalActivity {
         return pending;
     }
 
-    @Override protected void onSaveInstanceState(Bundle out) {
-        super.onSaveInstanceState(out);
+    private void captureDraft() {
         if (comment != null) {
             draft = new Bundle();
             draft.putString("zone", zone.getId());
@@ -451,6 +491,11 @@ public final class EntryEditorActivity extends JournalActivity {
             draft.putString("comment", comment.getText().toString());
             draft.putBoolean("confirmDelete", confirmation != null && confirmation.isShowing());
         }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        captureDraft();
         out.putBundle("draft", draft);
     }
 }

@@ -35,4 +35,13 @@ final class Ui {
         return e;
     }
     static TextView pill(Context c,String s,int color){TextView t=text(c,s,12,color,true);pad(t,10,6);t.setBackground(bg((color&0x00ffffff)|0x15000000,0,9,c));return t;}
+
+    static String durationLabel(long millis) {
+        if (millis == 0) return "0 мин";
+        long minutes = millis / 60_000;
+        if (minutes == 0) return "< 1 мин";
+        if (minutes < 60) return minutes + " мин";
+        long remaining = minutes % 60;
+        return (minutes / 60) + " ч" + (remaining == 0 ? "" : " " + remaining + " мин");
+    }
 }

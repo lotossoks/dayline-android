@@ -21,6 +21,7 @@ public final class Entry {
     @ColumnInfo(name = "exported_start") public Long exportedStart;
     @ColumnInfo(name = "exported_end") public Long exportedEnd;
     @ColumnInfo(name = "calendar_pending", defaultValue = "0") public int calendarPending;
+    @ColumnInfo(name = "calendar_color_pending") public Integer calendarColorPending;
     @ColumnInfo(name = "calendar_event_id") public Long calendarEventId;
     @ColumnInfo(name = "calendar_target") public Long calendarTarget;
     @ColumnInfo(name = "calendar_account") public String calendarAccount;

@@ -45,6 +45,7 @@ final class CalendarChecks {
         } finally {
             SyncWork.prefs(c).edit().remove("calendarId").remove("calendarAccount").commit();
             resolver.delete(ContentUris.withAppendedId(calendars, id), null, null);
+            resolver.delete(fixtureColors(account), Colors.COLOR_TYPE + "=?", new String[]{String.valueOf(Colors.TYPE_EVENT)});
         }
     }
 
@@ -122,7 +123,100 @@ final class CalendarChecks {
                         throw new AssertionError("Archiving a category changed a published Calendar event");
                 }
                 if (!dao.removals().isEmpty()) throw new AssertionError("Deletion still pending");
+                verifyColorChanges(c);
             } catch (Exception error) { throw new AssertionError(error); }
         });
+    }
+    private static void verifyColorChanges(Context c) throws Exception {
+        JournalDao dao = Journal.get(c).dao();
+        ContentResolver r = c.getContentResolver();
+        SharedPreferences prefs = SyncWork.prefs(c);
+        String account = prefs.getString("calendarAccount", "");
+        long calendar = prefs.getLong("calendarId", -1);
+        Uri colors = fixtureColors(account);
+        Category custom = new Category();
+        custom.type = UUID.randomUUID().toString();
+        custom.name = "Смена цвета";
+        custom.calendarTitle = custom.name;
+        custom.color = 0xff991111;
+        dao.saveCategory(custom);
+        long subject = dao.saveSubcategory(custom.type, 0, "Учебник");
+        long now = System.currentTimeMillis() - 60_000;
+        List<Long> rows = new ArrayList<>();
+        try {
+            addPaletteColor(r, colors, "red", 0xff990000);
+            addPaletteColor(r, colors, "green", 0xff009900);
+            long oldTime = now - 10L * 86_400_000;
+            long historic = dao.saveClosed(0, custom.type, subject, oldTime, oldTime + 10_000, "Архив");
+            long changed = dao.saveClosed(0, custom.type, subject, now - 10_000, now, "В Dayline");
+            long removed = dao.saveClosed(0, custom.type, subject, now - 8_000, now, "Удалён в Google");
+            long foreign = dao.saveClosed(0, custom.type, subject, now - 4_000, now, "Чужой идентификатор");
+            Collections.addAll(rows, historic, changed, removed, foreign);
+            CalendarExport.drain(c);
+            Entry published = dao.entry(changed);
+            Uri changedUri = ContentUris.withAppendedId(Events.CONTENT_URI, published.calendarEventId);
+            Uri removedUri = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(removed).calendarEventId);
+            Uri foreignUri = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(foreign).calendarEventId);
+            ContentValues manual = new ContentValues();
+            manual.put(Events.TITLE, "Заголовок из Google");
+            manual.put(Events.DESCRIPTION, "Текст из Google");
+            manual.put(Events.DTSTART, now - 35_000);
+            manual.put(Events.DTEND, now - 15_000);
+            manual.putNull(Events.CUSTOM_APP_URI);
+            r.update(changedUri, manual, null, null);
+            r.delete(removedUri, null, null);
+            ContentValues unrelated = new ContentValues();
+            unrelated.put(Events.CUSTOM_APP_URI, "other://event");
+            r.update(foreignUri, unrelated, null, null);
+            int before = liveEvents(r, calendar);
+            custom.color = 0xff119911;
+            custom.calendarTitle = "Новое имя будущих событий";
+            dao.saveCategory(custom);
+            // This tab can be disconnected or changed after a save. Each color uses its bound destination.
+            prefs.edit().remove("calendarId").commit();
+            CalendarExport.drain(c);
+            CalendarExport.drain(c);
+            if (!dao.pendingCalendarColors().isEmpty() || liveEvents(r, calendar) != before)
+                throw new AssertionError("Recolor left pending work, duplicated or recreated an event");
+            try (Cursor row = r.query(changedUri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART,
+                    Events.DTEND, Events.EVENT_COLOR_KEY, Events.CUSTOM_APP_URI}, null, null, null)) {
+                if (row == null || !row.moveToFirst() || !"Заголовок из Google".equals(row.getString(0))
+                        || !"Текст из Google".equals(row.getString(1)) || row.getLong(2) != now - 35_000
+                        || row.getLong(3) != now - 15_000 || !"green".equals(row.getString(4)) || !row.isNull(5))
+                    throw new AssertionError("Color-only update lost external edits or ignored the palette");
+            }
+            for (long untouched : new long[]{historic, foreign}) {
+                Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(untouched).calendarEventId);
+                try (Cursor row = r.query(uri, new String[]{Events.EVENT_COLOR_KEY}, null, null, null)) {
+                    if (!row.moveToFirst() || !"red".equals(row.getString(0)))
+                        throw new AssertionError("Recolored old or unrelated provider row");
+                }
+            }
+        } finally {
+            prefs.edit().putLong("calendarId", calendar).commit();
+            for (long id : rows) dao.deleteClosed(id);
+            CalendarExport.drain(c);
+        }
+    }
+
+    private static Uri fixtureColors(String account) {
+        return Colors.CONTENT_URI.buildUpon().appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+                .appendQueryParameter(Colors.ACCOUNT_NAME, account).appendQueryParameter(Colors.ACCOUNT_TYPE, "com.google").build();
+    }
+
+    private static void addPaletteColor(ContentResolver r, Uri uri, String key, int rgb) {
+        ContentValues color = new ContentValues();
+        color.put(Colors.COLOR_KEY, key);
+        color.put(Colors.COLOR_TYPE, Colors.TYPE_EVENT);
+        color.put(Colors.COLOR, rgb);
+        r.insert(uri, color);
+    }
+
+    private static int liveEvents(ContentResolver r, long calendar) {
+        try (Cursor count = r.query(Events.CONTENT_URI, new String[]{Events._ID}, Events.CALENDAR_ID + "=? AND "
+                + Events.DELETED + "=0", new String[]{String.valueOf(calendar)}, null)) {
+            if (count == null) throw new AssertionError("Calendar unavailable");
+            return count.getCount();
+        }
     }
 }

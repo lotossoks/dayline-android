@@ -5,6 +5,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase;
 import androidx.sqlite.db.SupportSQLiteOpenHelper;
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory;
 import app.dayline.core.Model.Snapshot;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,7 +27,57 @@ public final class JournalChecks {
         test.backgroundsAndArchive(context);
         test.foregroundCommands(context);
         test.manualAndSubjects(context);
+        test.calendarColorWindow(context);
         return test.checks;
+    }
+
+    private void calendarColorWindow(Context context) {
+        String name = "calendar-color-queue-test.db";
+        context.deleteDatabase(name);
+        Journal journal = Journal.open(context, name);
+        try {
+            JournalDao dao = journal.dao();
+            // March 30 crosses the spring DST change. March 24 midnight was still UTC+1.
+            Clock clock = Clock.fixed(Instant.parse("2025-03-30T16:00:00Z"), ZoneId.of("Europe/Berlin"));
+            long from = Instant.parse("2025-03-23T23:00:00Z").toEpochMilli();
+            long until = Instant.parse("2025-03-30T22:00:00Z").toEpochMilli();
+            long crosses = published(dao, "office", from - 100, from + 1);
+            long today = published(dao, "office", until - 1, until);
+            published(dao, "office", from - 100, from);
+            published(dao, "office", until, until + 100);
+            published(dao, "work", from, from + 100);
+            Entry imported = new Entry();
+            imported.type = "office"; imported.startTs = from; imported.endTs = until;
+            dao.insertEvent(imported);
+            long inflight = dao.saveClosed(0, "office", from, until, "Первая отправка");
+            dao.bindCalendar(inflight, 9, "fixture");
+            Category office = dao.category("office");
+            office.color = 0xff001122;
+            check(dao.saveCategory(office, clock), "color change schedules a calendar drain");
+            check(!dao.saveCategory(office, clock), "saving the same color adds no calendar work");
+            Set<Long> pending = dao.pendingCalendarColors().stream().map(e -> e.id).collect(Collectors.toSet());
+            check(pending.size() == 2 && pending.contains(crosses) && pending.contains(today)
+                    && dao.pendingCalendar().size() == 1, "only published overlapping rows and the current type receive color-only work");
+            dao.acknowledgeExport(dao.entry(inflight), 43);
+            check(dao.pendingCalendarColors().size() == 3, "a change during the first provider write survives its acknowledgement");
+            int previous = office.color;
+            office.color = 0xffaabbcc;
+            dao.saveCategory(office, clock);
+            dao.finishCalendarColor(crosses, "office", previous);
+            check(dao.entry(crosses).calendarColorPending == office.color, "a stale completion cannot drop the newest color");
+            dao.finishCalendarColor(crosses, "office", office.color);
+            check(dao.entry(crosses).calendarColorPending == null, "the matching completion clears the intent");
+        } finally {
+            journal.close();
+            context.deleteDatabase(name);
+        }
+    }
+
+    private long published(JournalDao dao, String type, long start, long end) {
+        long id = dao.saveClosed(0, type, start, end, "");
+        dao.bindCalendar(id, 9, "fixture");
+        dao.acknowledgeExport(dao.entry(id), id + 100);
+        return id;
     }
 
     private void upgradeV3(Context context) {
