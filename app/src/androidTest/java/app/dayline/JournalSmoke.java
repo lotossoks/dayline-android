@@ -189,6 +189,9 @@ final class JournalSmoke {
         ZoneId zone = ZoneId.systemDefault();
         long start = yesterday.atTime(23, 59).atZone(zone).toInstant().toEpochMilli();
         long end = today.atStartOfDay(zone).toInstant().toEpochMilli();
+        // A backdated entry must come into view even with a full first page of newer events.
+        java.util.ArrayList<Long> newer = new java.util.ArrayList<>();
+        for (int i = 0; i < 31; i++) newer.add(dao.saveClosed(0, "break", end, end, null));
         open();
         Instrumentation.ActivityMonitor monitor = test.addMonitor("app.dayline.EntryEditorActivity", null, false);
         try {
@@ -223,7 +226,7 @@ final class JournalSmoke {
         dao.saveClosed(created.id, created.type, created.subcategoryId, start + 321, end + 654, created.comment);
         String when = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm:ss", Locale.forLanguageTag("ru"))
                 .format(LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(start), zone));
-        tapReachable("Изменить запись · Учёба · Матан · " + when);
+        tap("Изменить запись · Учёба · Матан · " + when);
         await(() -> find(note) != null && find("Матан") != null, "pencil opens populated editor");
         enter(note, note + " изменена");
         tapReachable("Сохранить");
@@ -239,6 +242,7 @@ final class JournalSmoke {
         tapReachable("Удалить");
         tapReachable("Удалить запись");
         await(() -> dao.entry(created.id) == null, "confirmed deletion");
+        for (long id : newer) dao.deleteClosed(id);
     }
 
     void run() {

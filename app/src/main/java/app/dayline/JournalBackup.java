@@ -373,6 +373,7 @@ public final class JournalBackup {
             dao.restoreEvents(snapshot.events);
             dao.restoreMetrics(snapshot.metrics);
             dao.restoreDrafts(snapshot.drafts);
+            dao.advanceForegroundRevision();
             // Orphaned drafts still own their historical IDs, including after restoring to a fresh phone.
             db.execSQL("INSERT INTO sqlite_sequence(name,seq) SELECT 'event',0 WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='event')");
             db.execSQL("UPDATE sqlite_sequence SET seq=MAX(seq,COALESCE((SELECT MAX(id) FROM day_draft),0)) WHERE name='event'");

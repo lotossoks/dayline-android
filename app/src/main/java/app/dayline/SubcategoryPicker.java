@@ -12,22 +12,22 @@ import static app.dayline.Ui.*;
 
 public final class SubcategoryPicker extends JournalActivity {
     private String type;
-    private long expected, latest;
+    private long expected, revision;
     private boolean switching;
     private record Choices(Category parent, List<Subcategory> items, Entry current) {}
 
-    static Intent intent(Context context, String type, long expected, long latest) {
+    static Intent intent(Context context, String type, long expected, long revision) {
         Uri uri = new Uri.Builder().scheme("dayline").authority("select")
-                .appendPath(type).appendPath(String.valueOf(expected)).appendPath(String.valueOf(latest)).build();
+                .appendPath(type).appendPath(String.valueOf(expected)).appendPath(String.valueOf(revision)).build();
         return new Intent(context, SubcategoryPicker.class).setData(uri)
-                .putExtra("type", type).putExtra("expected", expected).putExtra("latest", latest);
+                .putExtra("type", type).putExtra("expected", expected).putExtra("latest", revision);
     }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         type = getIntent().getStringExtra("type");
         expected = getIntent().getLongExtra("expected", -1);
-        latest = getIntent().getLongExtra("latest", -1);
+        revision = getIntent().getLongExtra("latest", -1);
         setFinishOnTouchOutside(true);
         setTitle("Выберите подкатегорию");
         background(() -> {
@@ -74,8 +74,8 @@ public final class SubcategoryPicker extends JournalActivity {
             return;
         }
         background(() -> id == null
-                ? Tracker.switchFromWidget(this, type, expected, latest, System.currentTimeMillis())
-                : Tracker.selectSubject(this, type, id, expected, latest, System.currentTimeMillis()),
+                ? Tracker.switchFromWidget(this, type, expected, revision, System.currentTimeMillis())
+                : Tracker.selectSubject(this, type, id, expected, revision, System.currentTimeMillis()),
                 changed -> {
                     if (!changed) message("Таймер или список подкатегорий уже изменился");
                     finish();

@@ -110,8 +110,17 @@ public abstract class JournalDao {
             """)
     public abstract List<Entry> periodEntries(long from, long until);
 
-    @Query("SELECT * FROM event WHERE end_ts IS NOT NULL ORDER BY start_ts DESC, id DESC LIMIT :limit")
-    public abstract List<Entry> recentClosed(int limit);
+    @Query("SELECT * FROM event WHERE end_ts IS NOT NULL ORDER BY start_ts DESC, id DESC LIMIT :limit OFFSET :offset")
+    public abstract List<Entry> recentClosed(int limit, int offset);
+
+    public List<Entry> recentClosed(int limit) { return recentClosed(limit, 0); }
+
+    @Query("""
+            SELECT COUNT(*) FROM event newer JOIN event target ON target.id=:id
+            WHERE newer.end_ts IS NOT NULL AND
+                (newer.start_ts > target.start_ts OR (newer.start_ts=target.start_ts AND newer.id > target.id))
+            """)
+    public abstract int closedPosition(long id);
 
     @Query("SELECT * FROM event ORDER BY start_ts DESC, id DESC LIMIT :limit")
     public abstract List<Entry> recent(int limit);
@@ -121,6 +130,12 @@ public abstract class JournalDao {
 
     @Query("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'), 0)")
     public abstract long latestEventId();
+
+    @Query("SELECT revision FROM foreground_revision WHERE singleton=1")
+    public abstract long foregroundRevision();
+
+    @Query("UPDATE foreground_revision SET revision=revision+1 WHERE singleton=1")
+    abstract void advanceForegroundRevision();
 
     @Query("""
             UPDATE event
@@ -132,6 +147,12 @@ public abstract class JournalDao {
 
     @Insert
     abstract long insertEvent(Entry entry);
+
+    private long insertForeground(Entry entry) {
+        long id = insertEvent(entry);
+        advanceForegroundRevision();
+        return id;
+    }
 
     @Query("UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL THEN 1 ELSE calendar_pending END WHERE id=:id AND end_ts IS NOT NULL")
     abstract void editClosed(long id, String type, Long subject, String name, long start, long end, String comment);
@@ -175,7 +196,7 @@ public abstract class JournalDao {
         row.endTs = end;
         row.comment = comment;
         row.calendarPending = 1;
-        return insertEvent(row);
+        return target.background ? insertEvent(row) : insertForeground(row);
     }
 
     @Query("INSERT INTO calendar_removal (id,target,account,remote,start,end) SELECT id,calendar_target,calendar_account,calendar_event_id,exported_start,exported_end FROM event WHERE id=:id AND calendar_target IS NOT NULL AND calendar_account IS NOT NULL")
@@ -235,14 +256,14 @@ public abstract class JournalDao {
 
     /** A widget frame may also check that the journal has not made a full idle-to-idle cycle. */
     @Transaction
-    public boolean switchTo(String type, long expectedId, long expectedLatestId, long now) {
-        if (expectedLatestId != -1 && latestEventId() != expectedLatestId) return false;
+    public boolean switchTo(String type, long expectedId, long expectedRevision, long now) {
+        if (expectedRevision != -1 && foregroundRevision() != expectedRevision) return false;
         return switchTimer(type, null, false, expectedId, now);
     }
 
     @Transaction
-    public boolean switchSubject(String type, Long subcategoryId, long expectedId, long expectedLatest, long now) {
-        if (expectedLatest != -1 && latestEventId() != expectedLatest) return false;
+    public boolean switchSubject(String type, Long subcategoryId, long expectedId, long expectedRevision, long now) {
+        if (expectedRevision != -1 && foregroundRevision() != expectedRevision) return false;
         return switchTimer(type, subcategoryId, true, expectedId, now);
     }
 
@@ -269,7 +290,7 @@ public abstract class JournalDao {
         next.startTs = now;
         next.subcategoryId = subcategoryId;
         next.subcategoryName = subject == null ? null : subject.name;
-        long id = insertEvent(next);
+        long id = insertForeground(next);
         if (firstTrackedId() == 0) log(JournalMetric.TRACKING_START, now, id);
         if (current != null) log(JournalMetric.GAPLESS_SWITCH, now, id);
 

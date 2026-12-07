@@ -20,6 +20,7 @@ public final class JournalChecks {
         test.upgradeV3(context);
         test.switches(context);
         test.backgroundsAndArchive(context);
+        test.foregroundCommands(context);
         test.manualAndSubjects(context);
         return test.checks;
     }
@@ -143,6 +144,40 @@ public final class JournalChecks {
         throw new AssertionError("Accepted an unavailable category or subcategory");
     }
 
+    private void foregroundCommands(Context context) throws Exception {
+        String name = "foreground-commands-test.db";
+        context.deleteDatabase(name);
+        Journal journal = Journal.open(context, name);
+        try {
+            JournalDao dao = journal.dao();
+            long now = System.currentTimeMillis() - 60_000;
+            long subject = dao.subcategories("study").get(0).id;
+            long beforeStart = dao.foregroundRevision();
+            check(dao.toggleBackground("office", 0, now), "start office with the subject picker open");
+            long office = dao.activeBackgrounds().get(0).id;
+            check(dao.switchSubject("study", subject, 0, beforeStart, now + 1),
+                    "the subject picker remains valid after a background start");
+            long study = dao.active().id;
+            long beforeStop = dao.foregroundRevision();
+            check(dao.toggleBackground("office", office, now + 2), "stop office with a widget frame visible");
+            check(dao.switchTo("study", study, beforeStop, now + 3),
+                    "widget stop remains valid after a background stop");
+            check(dao.deleteClosed(study) && !dao.switchTo("work", 0, beforeStart, now + 4),
+                    "deleting a completed foreground cycle cannot revive an old idle command");
+            long beforeRestore = dao.foregroundRevision();
+            var output = new java.io.ByteArrayOutputStream();
+            JournalBackup.write(journal, output, now + 5);
+            var snapshot = JournalBackup.read(context, new java.io.ByteArrayInputStream(output.toByteArray()), now + 5);
+            JournalBackup.restore(journal, snapshot);
+            check(!dao.switchSubject("study", subject, 0, beforeRestore, now + 6)
+                    && dao.switchSubject("study", subject, 0, dao.foregroundRevision(), now + 6),
+                    "restoring an identical idle journal accepts only newly rendered commands");
+        } finally {
+            journal.close();
+            context.deleteDatabase(name);
+        }
+    }
+
     private void manualAndSubjects(Context context) throws Exception {
         String name = "manual-subject-test.db";
         context.deleteDatabase(name);
@@ -174,7 +209,7 @@ public final class JournalChecks {
             dao.acknowledgeExport(exported, 17);
             check(dao.entry(manual).calendarPending == 1, "stale provider ack cannot lose an edit");
             check(dao.deleteClosed(manual) && !dao.deleteClosed(manual), "delete once");
-            long priorFrame = dao.latestEventId();
+            long priorFrame = dao.foregroundRevision();
             long transientEntry = dao.saveClosed(0, "move", now - 600, now, "");
             dao.deleteClosed(transientEntry);
             check(!dao.switchSubject("study", micro, 0, priorFrame, now + 2700), "idle picker cannot replay after newer deleted interval");
@@ -317,7 +352,7 @@ public final class JournalChecks {
             check(dao.switchTo("sleep", -1, MORNING + 140_000) && dao.active() == null,
                     "same type stops even at the same millisecond");
             check(!dao.switchTo("work", 0, 0, MORNING + 140_000), "reject an older idle widget frame");
-            check(dao.switchTo("sleep", 0, dao.latestEventId(), MORNING + 140_000), "restart immediately");
+            check(dao.switchTo("sleep", 0, dao.foregroundRevision(), MORNING + 140_000), "restart immediately");
             check(dao.switchTo("work", -1, MORNING + 141_000), "start work after the previous sleep");
             check(dao.switchTo("sleep", -1, MORNING + 146_000) && dao.openDrafts().isEmpty(),
                     "repeated sleep leaves the journal free of new drafts");

@@ -30,7 +30,7 @@ public class TimerWidget extends AppWidgetProvider {
     private static final String CONTROL = "app.dayline.widget.CONTROL";
     private static final String TYPE = "categoryType";
     private static final String ACTIVE_ID = "activeId";
-    private static final String LATEST_ID = "latestId";
+    private static final String REVISION = "latestId";
     private static final String TAG = "DaylineWidget";
     private static final String[] DEFAULT_TYPES = {"sleep", "break", "move", "work"};
     private static final int[] CONTROLS = {
@@ -107,7 +107,7 @@ public class TimerWidget extends AppWidgetProvider {
         Journal journal = Journal.get(context);
         WidgetState state = journal.runInTransaction(() -> {
             JournalDao dao = journal.dao();
-            return new WidgetState(dao.categories(), dao.active(), dao.latestEventId(), new HashSet<>(dao.typesWithSubcategories()));
+            return new WidgetState(dao.categories(), dao.active(), dao.foregroundRevision(), new HashSet<>(dao.typesWithSubcategories()));
         });
         AppWidgetManager manager = AppWidgetManager.getInstance(context);
         for (int id : ids) {
@@ -187,18 +187,18 @@ public class TimerWidget extends AppWidgetProvider {
         long activeId = active == null ? 0 : active.id;
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         if (pickSubject) {
-            Intent choose = SubcategoryPicker.intent(context, category.type, activeId, state.latestId)
+            Intent choose = SubcategoryPicker.intent(context, category.type, activeId, state.revision)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             views.setOnClickPendingIntent(control, PendingIntent.getActivity(context, id, choose, flags));
             return;
         }
         Intent tap = new Intent(context, compact ? CompactTimerWidget.class : TimerWidget.class).setAction(CONTROL)
                 .setData(widgetUri(id).appendPath(category.type).appendPath(Long.toString(activeId))
-                        .appendPath(Long.toString(state.latestId)).build())
+                        .appendPath(Long.toString(state.revision)).build())
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                 .putExtra(TYPE, category.type)
                 .putExtra(ACTIVE_ID, activeId)
-                .putExtra(LATEST_ID, state.latestId);
+                .putExtra(REVISION, state.revision);
         views.setOnClickPendingIntent(control, PendingIntent.getBroadcast(context, id, tap, flags));
     }
 
@@ -221,15 +221,15 @@ public class TimerWidget extends AppWidgetProvider {
             int id = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
             String type = intent.getStringExtra(TYPE);
             long activeId = intent.getLongExtra(ACTIVE_ID, -1);
-            long latestId = intent.getLongExtra(LATEST_ID, -1);
-            if (type == null || activeId < 0 || latestId < 0) return;
+            long revision = intent.getLongExtra(REVISION, -1);
+            if (type == null || activeId < 0 || revision < 0) return;
             enqueue(() -> {
                 if (provider(app, id) != getClass()) return;
                 JournalDao dao = Journal.get(app).dao();
                 List<Category> categories = dao.categories();
                 if (selectedTypes(app, id, categories, getClass() == CompactTimerWidget.class).contains(type)
                         && dao.subcategories(type).isEmpty()) {
-                    Tracker.switchFromWidget(app, type, activeId, latestId, now);
+                    Tracker.switchFromWidget(app, type, activeId, revision, now);
                 }
                 // Also refresh stale taps when a launcher kept an older set of views.
                 render(app, new int[]{id});
@@ -286,13 +286,13 @@ public class TimerWidget extends AppWidgetProvider {
     static final class WidgetState {
         final List<Category> categories;
         final Entry active;
-        final long latestId;
+        final long revision;
         final Set<String> typesWithSubcategories;
 
-        WidgetState(List<Category> categories, Entry active, long latestId, Set<String> typesWithSubcategories) {
+        WidgetState(List<Category> categories, Entry active, long revision, Set<String> typesWithSubcategories) {
             this.categories = categories;
             this.active = active;
-            this.latestId = latestId;
+            this.revision = revision;
             this.typesWithSubcategories = typesWithSubcategories;
         }
     }

@@ -12,20 +12,20 @@ final class Tracker {
         return switchFromWidget(context, type, expectedId, -1, now);
     }
 
-    static synchronized boolean switchFromWidget(Context context, String type, long expectedId, long expectedLatestId, long now) {
-        return change(context, type, null, false, expectedId, expectedLatestId, now);
+    static synchronized boolean switchFromWidget(Context context, String type, long expectedId, long expectedRevision, long now) {
+        return change(context, type, null, false, expectedId, expectedRevision, now);
     }
 
-    static synchronized boolean selectSubject(Context context, String type, long subject, long expectedId, long expectedLatestId, long now) {
-        return change(context, type, subject, true, expectedId, expectedLatestId, now);
+    static synchronized boolean selectSubject(Context context, String type, long subject, long expectedId, long expectedRevision, long now) {
+        return change(context, type, subject, true, expectedId, expectedRevision, now);
     }
 
-    private static boolean change(Context context, String type, Long subject, boolean selected, long expectedId, long expectedLatestId, long now) {
+    private static boolean change(Context context, String type, Long subject, boolean selected, long expectedId, long expectedRevision, long now) {
         Context c = context.getApplicationContext();
         JournalDao dao = Journal.get(c).dao();
         Entry before = dao.active();
-        boolean changed = selected ? dao.switchSubject(type, subject, expectedId, expectedLatestId, now)
-                : dao.switchTo(type, expectedId, expectedLatestId, now);
+        boolean changed = selected ? dao.switchSubject(type, subject, expectedId, expectedRevision, now)
+                : dao.switchTo(type, expectedId, expectedRevision, now);
         if (!changed) return false;
         // The local transaction has committed. A failed OS service must not report this tap as failed.
         if (before != null) dispatch(() -> SyncWork.calendar(c));

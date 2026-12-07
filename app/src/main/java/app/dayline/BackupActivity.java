@@ -23,9 +23,9 @@ public final class BackupActivity extends JournalActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         page("Резервная копия");
-        add(body, label(this, "В файл входят категории, история, метрики и черновики закрытия дня. "
-                + "Активный таймер сохраняется в файле как закрытая запись и продолжает идти на телефоне."), 4);
-        add(body, label(this, "Очередь тем для психолога, аккаунты и настройки синхронизации остаются "
+        add(body, label(this, "В копию входят занятия, подкатегории, фоновые отметки и записанное время. "
+                + "Текущие интервалы сохранятся в копии до этого момента. На телефоне таймеры продолжат идти."), 4);
+        add(body, label(this, "Аккаунты и настройки синхронизации остаются "
                 + "на устройстве."), 8);
         save = button(this, "Сохранить копию", true, () -> pick(EXPORT));
         restore = button(this, "Восстановить из копии", false, () -> pick(IMPORT));

@@ -86,6 +86,7 @@ public final class MainActivity extends Activity {
     private boolean visibleState;
     private boolean notificationPromptPending;
     private int requestedLimit = PAGE_SIZE;
+    private int historyOffset;
     private int scrollPosition;
     private int scrollTop;
     private static final int EDIT_ENTRY = 42;
@@ -101,6 +102,7 @@ public final class MainActivity extends Activity {
         super.onCreate(saved);
         if (saved != null) {
             requestedLimit = saved.getInt("historyLimit", PAGE_SIZE);
+            historyOffset = saved.getInt("historyOffset");
             scrollPosition = saved.getInt("scrollPosition");
             scrollTop = saved.getInt("scrollTop");
             notificationPromptPending = saved.getBoolean("notificationPromptPending");
@@ -152,6 +154,7 @@ public final class MainActivity extends Activity {
         rememberScroll();
         out.putLong("revealId", revealId);
         out.putInt("historyLimit", requestedLimit);
+        out.putInt("historyOffset", historyOffset);
         out.putInt("scrollPosition", scrollPosition);
         out.putInt("scrollTop", scrollTop);
         out.putBoolean("notificationPromptPending", notificationPromptPending);
@@ -217,6 +220,8 @@ public final class MainActivity extends Activity {
     private void refresh() {
         int version = ++refreshVersion;
         int limit = requestedLimit;
+        int previousOffset = historyOffset;
+        long targetId = revealId;
         Context context = getApplicationContext();
         JOURNAL_WORK.execute(() -> {
             try {
@@ -225,9 +230,13 @@ public final class MainActivity extends Activity {
                 List<Category> backgrounds = dao.backgroundCategories();
                 List<Entry> runningBackgrounds = dao.activeBackgrounds();
                 List<Category> categories = dao.categories();
-                long revision = dao.latestEventId();
+                long revision = dao.foregroundRevision();
                 Entry current = dao.active();
-                List<Entry> entries = dao.recentClosed(limit + 1);
+                int position = targetId == 0 ? previousOffset : dao.closedPosition(targetId);
+                boolean changePage = position < previousOffset || position >= previousOffset + (long) limit;
+                int offset = changePage ? (position / PAGE_SIZE) * PAGE_SIZE : previousOffset;
+                int pageLimit = changePage ? PAGE_SIZE : limit;
+                List<Entry> entries = dao.recentClosed(pageLimit + 1, offset);
                 List<String> types = dao.typesWithSubcategories();
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
@@ -236,7 +245,9 @@ public final class MainActivity extends Activity {
                     journalRevision = revision;
                     subjectTypes.clear();
                     subjectTypes.addAll(types);
-                    render(categories, backgrounds, runningBackgrounds, current, entries, limit);
+                    historyOffset = offset;
+                    requestedLimit = pageLimit;
+                    render(categories, backgrounds, runningBackgrounds, current, entries, pageLimit);
                     offerNotificationPermission();
                 });
             } catch (RuntimeException error) {
@@ -292,7 +303,14 @@ public final class MainActivity extends Activity {
         weight(feedHeading, text(this, "Лента событий", 21, INK, true));
         feedHeading.addView(iconAction(R.drawable.ic_add, "Добавить запись", () -> editEntry(0)));
         add(header, feedHeading, 9);
-        if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
+        if (historyOffset > 0) {
+            add(header, button(this, "К последним записям", false, () -> {
+                historyOffset = 0;
+                requestedLimit = PAGE_SIZE;
+                journal.setSelection(0);
+                refresh();
+            }), 4);
+        } else if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
         gap(header, 12);
         updateElapsed();
 

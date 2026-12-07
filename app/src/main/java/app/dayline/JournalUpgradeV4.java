@@ -13,7 +13,15 @@ final class JournalUpgradeV4 extends Migration {
     @Override public void migrate(@NonNull SupportSQLiteDatabase db) {
         db.execSQL("ALTER TABLE category ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
         db.execSQL("ALTER TABLE category ADD COLUMN background INTEGER NOT NULL DEFAULT 0");
+        db.execSQL("CREATE TABLE foreground_revision (singleton INTEGER NOT NULL PRIMARY KEY, revision INTEGER NOT NULL)");
+        initializeRevision(db);
         seedOffice(db);
+    }
+
+    static void initializeRevision(SupportSQLiteDatabase db) {
+        // Before v4 widget frames used the event sequence, including IDs of deleted intervals.
+        db.execSQL("INSERT INTO foreground_revision(singleton,revision) "
+                + "SELECT 1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'), 0)");
     }
 
     // Called once on creation, upgrade or import of a pre-v4 backup.
