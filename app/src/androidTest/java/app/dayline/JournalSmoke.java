@@ -142,6 +142,7 @@ final class JournalSmoke {
         tap("■  Матан");
         await(() -> dao.active() == null, "stop selected subject");
         tap("Настройки");
+        tap("Категории");
         tap("Перемещение");
         tap("Подкатегории");
         tap("Добавить подкатегорию");
@@ -150,14 +151,35 @@ final class JournalSmoke {
         tap("Сохранить");
         await(() -> find(name) != null, "custom subject saved and visible");
         tap("Назад");
-        tap("Отмена");
         tap("Назад");
+        tap("Назад");
+        tap("Сегодня");
         tap("Выбрать подкатегорию · Перемещение");
         tap("▶  " + name);
         await(() -> dao.active() != null && name.equals(dao.active().subcategoryName), "custom subject started");
         tap("Выбрать подкатегорию · Перемещение");
         tap("■  " + name);
         await(() -> dao.active() == null, "custom subject stopped");
+    }
+
+    void runBackground() {
+        open();
+        tap("Начать отметку · В офисе");
+        await(() -> dao.activeBackgrounds().size() == 1, "office starts");
+        long office = dao.activeBackgrounds().get(0).id;
+        tap("Запустить Работа");
+        await(() -> active("work"), "foreground started");
+        long work = dao.active().id;
+        tap("Статистика");
+        tap("Неделя");
+        await(() -> find("В офисе") != null, "ongoing office in weekly statistics");
+        tap("День");
+        await(() -> find("Работа") != null, "work in daily statistics");
+        tap("Сегодня");
+        tapReachable("Завершить отметку · В офисе");
+        await(() -> dao.entry(office).endTs != null && dao.active().id == work, "closing background keeps work running");
+        tap("Остановить Работа");
+        await(() -> dao.entry(work).endTs != null && dao.activeBackgrounds().isEmpty(), "overlap recorded separately");
     }
 
     void runEditor() {
@@ -183,9 +205,9 @@ final class JournalSmoke {
             await(() -> find("Выберите подкатегорию занятия") != null, "subject required");
             tapReachable("Выберите подкатегорию");
             tapReachable("Матан");
-            pick("Дата начала", DatePicker.class, p -> p.updateDate(yesterday.getYear(), yesterday.getMonthValue()-1, yesterday.getDayOfMonth()));
+            String dateToday = today.format(DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT));
+            pick("Дата начала, " + dateToday, DatePicker.class, p -> p.updateDate(yesterday.getYear(), yesterday.getMonthValue()-1, yesterday.getDayOfMonth()));
             pick("Время начала", TimePicker.class, p -> { p.setHour(23); p.setMinute(59); });
-            pick("Дата окончания", DatePicker.class, p -> p.updateDate(today.getYear(), today.getMonthValue()-1, today.getDayOfMonth()));
             pick("Время окончания", TimePicker.class, p -> { p.setHour(0); p.setMinute(0); });
             enter("Комментарий", note);
             test.runOnMainSync(editor::recreate);
@@ -233,32 +255,18 @@ final class JournalSmoke {
         if (!dao.entry(workId).endTs.equals(dao.active().startTs)) throw new AssertionError("non-contiguous switch");
         await(() -> find("Остановить Перемещение") != null, "movement shown");
         tap("Запустить Сон");
-        await(() -> find("Задачи на завтра") != null, "offered Phase 1 draft");
-        if (!dao.entry(workId).phaseOne || dao.pendingDraft().id != workId) throw new AssertionError("wrong closing entry");
-        enter("По одной задаче на строку", "Купить билет\nПозвонить");
-        await(() -> dao.draft(workId).text.equals("Купить билет\nПозвонить"), "daily tasks saved offline");
-        // Intercept the real handoff at Instrumentation so a test cannot submit external notes.
-        IntentFilter send = new IntentFilter(Intent.ACTION_SEND);
-        try { send.addDataType("text/plain"); } catch (IntentFilter.MalformedMimeTypeException error) { throw new AssertionError(error); }
-        Instrumentation.ActivityMonitor keep = test.addMonitor(send, new Instrumentation.ActivityResult(android.app.Activity.RESULT_OK, null), true);
-        try {
-            tap("Передать в Google Keep");
-            await(() -> keep.getHits() == 1 && dao.draft(workId).state == 1, "daily list handed to Keep");
-        } finally { test.removeMonitor(keep); }
+        await(() -> active("sleep"), "sleep starts without a task dialog");
+        if (find("Темы для психолога") != null || dao.pendingDraft() != null)
+            throw new AssertionError("retired actions still offered");
         tap("Остановить Сон"); await(() -> dao.active() == null, "stop from app");
-        // Use the launcher's own pin dialog and its actual RemoteViews.
-        if (SyncWork.prefs(context).contains("docId")) throw new AssertionError("Use a disposable, unconfigured Docs fixture");
-        tap("Темы для психолога");
-        enter("Одна тема", "Обсудить режим сна");
-        tap("Добавить тему");
-        await(() -> dao.topics().stream().anyMatch(row -> row.text.equals("Обсудить режим сна")), "topic queued offline");
-        tap("Назад");
         tap("Настройки");
+        tap("Категории");
         tap("Добавить категорию");
         enter("Название категории", "Чтение");
         tap("Сохранить");
         await(() -> dao.categories().stream().anyMatch(category -> category.name.equals("Чтение")), "custom category saved");
-        tap("Добавить виджет на рабочий стол");
+        tap("Назад");
+        tapReachable("Добавить виджет на рабочий стол");
         tap("Добавить полный виджет");
         await(() -> find("Add to home screen") != null || find("Добавить на главный экран") != null, "launcher pin dialog");
         tap(find("Add to home screen") != null ? "Add to home screen" : "Добавить на главный экран");

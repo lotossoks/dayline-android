@@ -39,6 +39,17 @@ public final class CompactTimerWidget extends TimerWidget {
         String pkg = context.getPackageName();
         RemoteViews grid = new RemoteViews(pkg, R.layout.widget_compact);
         grid.removeAllViews(R.id.compact_grid);
+        if (shown.isEmpty()) {
+            RemoteViews row = new RemoteViews(pkg, R.layout.widget_compact_row);
+            RemoteViews empty = new RemoteViews(pkg, R.layout.widget_compact_button);
+            empty.setTextViewText(R.id.compact_button, "Категории");
+            android.content.Intent settings = new android.content.Intent(context, SettingsActivity.class);
+            empty.setOnClickPendingIntent(R.id.compact_button, android.app.PendingIntent.getActivity(
+                    context, id, settings, android.app.PendingIntent.FLAG_IMMUTABLE));
+            row.addView(R.id.compact_row, empty);
+            grid.addView(R.id.compact_grid, row);
+            return grid;
+        }
         int columns = WidgetGrid.columns(shown.size(), width, height);
         for (int start = 0; start < shown.size(); start += columns) {
             RemoteViews row = new RemoteViews(pkg, R.layout.widget_compact_row);

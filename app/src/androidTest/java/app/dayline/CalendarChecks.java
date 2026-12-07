@@ -104,6 +104,23 @@ final class CalendarChecks {
                 try (Cursor row = r.query(uri,new String[]{Events.DELETED},null,null,null)) {
                     if (row.moveToFirst() && row.getInt(0)==0) throw new AssertionError("Provider row still live");
                 }
+                Category prior = new Category();
+                prior.type = UUID.randomUUID().toString();
+                prior.name = "Категория для удаления";
+                prior.calendarTitle = prior.name;
+                dao.saveCategory(prior);
+                long sub = dao.saveSubcategory(prior.type, 0, "Предмет");
+                long historical = dao.saveClosed(0, prior.type, sub, now - 3000, now, "До удаления");
+                CalendarExport.drain(c);
+                long providerId = dao.entry(historical).calendarEventId;
+                if (!dao.archiveCategory(prior.type, now)) throw new AssertionError("Archive failed");
+                CalendarExport.drain(c);
+                try (Cursor row = r.query(ContentUris.withAppendedId(Events.CONTENT_URI, providerId),
+                        new String[]{Events.DELETED, Events.TITLE, Events.DTSTART, Events.DTEND, Events.DESCRIPTION}, null, null, null)) {
+                    if (row == null || !row.moveToFirst() || row.getInt(0) != 0 || !(prior.name + " · Предмет").equals(row.getString(1))
+                            || row.getLong(2) != now-3000 || row.getLong(3) != now || !"До удаления".equals(row.getString(4)))
+                        throw new AssertionError("Archiving a category changed a published Calendar event");
+                }
                 if (!dao.removals().isEmpty()) throw new AssertionError("Deletion still pending");
             } catch (Exception error) { throw new AssertionError(error); }
         });

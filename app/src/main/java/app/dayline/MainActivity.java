@@ -80,7 +80,7 @@ public final class MainActivity extends Activity {
     private long requestId;
     private HistoryAdapter history;
     private Entry active;
-    private DayDraft pendingDraft;
+    private TextView dateHeading;
     private boolean resumed;
     private boolean switching;
     private boolean visibleState;
@@ -88,7 +88,8 @@ public final class MainActivity extends Activity {
     private int requestedLimit = PAGE_SIZE;
     private int scrollPosition;
     private int scrollTop;
-    private boolean hasDetachedTasks;
+    private static final int EDIT_ENTRY = 42;
+    private long revealId;
     private long journalRevision;
     private int refreshVersion;
     private AlertDialog commentDialog;
@@ -103,9 +104,10 @@ public final class MainActivity extends Activity {
             scrollPosition = saved.getInt("scrollPosition");
             scrollTop = saved.getInt("scrollTop");
             notificationPromptPending = saved.getBoolean("notificationPromptPending");
+            revealId = saved.getLong("revealId");
         }
 
-        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 27 ? BG : GREEN);
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 27 ? WHITE : GREEN);
         View decor = getWindow().getDecorView();
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                 | (Build.VERSION.SDK_INT >= 27 ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
@@ -148,6 +150,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         rememberScroll();
+        out.putLong("revealId", revealId);
         out.putInt("historyLimit", requestedLimit);
         out.putInt("scrollPosition", scrollPosition);
         out.putInt("scrollTop", scrollTop);
@@ -177,9 +180,14 @@ public final class MainActivity extends Activity {
 
         LinearLayout brand = row(this);
         pad(brand, 20, 12);
-        weight(brand, text(this, "Dayline", 28, INK, true));
-        brand.addView(button(this, "Настройки", false,
-                () -> startActivity(new Intent(this, SettingsActivity.class))));
+        LinearLayout heading = column(this);
+        add(heading, text(this, "Сегодня", 27, INK, true), 0);
+        dateHeading = label(this, "");
+        add(heading, dateHeading, 2);
+        weight(brand, heading);
+        TextView manual = button(this, "Добавить запись", true, () -> editEntry(0));
+        manual.setContentDescription("Добавить запись");
+        brand.addView(manual);
         add(root, brand, 0);
 
         journal = new ListView(this);
@@ -202,6 +210,7 @@ public final class MainActivity extends Activity {
         history = new HistoryAdapter();
         journal.setAdapter(history);
         root.addView(journal, new LinearLayout.LayoutParams(-1, 0, 1));
+        add(root, Navigation.bar(this), 0);
         setContentView(root);
     }
 
@@ -212,23 +221,23 @@ public final class MainActivity extends Activity {
         JOURNAL_WORK.execute(() -> {
             try {
                 var dao = Journal.get(context).dao();
+                List<Category> all = dao.allCategories();
+                List<Category> backgrounds = dao.backgroundCategories();
+                List<Entry> runningBackgrounds = dao.activeBackgrounds();
                 List<Category> categories = dao.categories();
                 long revision = dao.latestEventId();
                 Entry current = dao.active();
-                // One extra row detects another page; a possible open entry is shown in its own card.
-                List<Entry> entries = new ArrayList<>(dao.recent(limit + 2));
-                entries.removeIf(entry -> entry.endTs == null);
+                List<Entry> entries = dao.recentClosed(limit + 1);
                 List<String> types = dao.typesWithSubcategories();
-                boolean detached = !dao.detachedDrafts().isEmpty();
-                DayDraft draft = dao.pendingDraft();
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
-                    hasDetachedTasks = detached;
+                    categoriesByType.clear();
+                    for (Category category : all) categoriesByType.put(category.type, category);
                     journalRevision = revision;
                     subjectTypes.clear();
                     subjectTypes.addAll(types);
-                    render(categories, current, entries, draft, limit);
-                    offerDraftOrPermission();
+                    render(categories, backgrounds, runningBackgrounds, current, entries, limit);
+                    offerNotificationPermission();
                 });
             } catch (RuntimeException error) {
                 Log.e(TAG, "Reading journal", error);
@@ -247,19 +256,22 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void render(List<Category> categories, Entry current, List<Entry> entries,
-            DayDraft draft, int limit) {
+    private void render(List<Category> categories, List<Category> backgrounds, List<Entry> runningBackgrounds,
+            Entry current, List<Entry> entries, int limit) {
         rememberScroll();
-        categoriesByType.clear();
-        for (Category category : categories) categoriesByType.put(category.type, category);
         if (current == null || active == null || current.id != active.id) countdownUntil = 0;
         active = current;
-        pendingDraft = draft;
+        dateHeading.setText(java.time.LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM", RU)));
 
         header.removeAllViews();
         activityButtons.clear();
-        add(header, activeCard(), 4);
-        add(header, activityGrid(categories), 14);
+        elapsed = null;
+        countdown = null;
+        if (active != null) add(header, activeCard(), 2);
+        add(header, text(this, "Занятия", 19, INK, true), active == null ? 2 : 14);
+        if (categories.isEmpty()) {
+            add(header, button(this, "Настроить категории", false, () -> startActivity(new Intent(this, SettingsActivity.class))), 6);
+        } else add(header, activityGrid(categories), 8);
         reminderButton = button(this, "Время сделать перерыв", false, () -> startActivity(
                 new Intent(this, BreakActivity.class).putExtra(Breaks.EXTRA_REQUEST_ID, requestId)));
         reminderButton.setVisibility(View.GONE);
@@ -272,17 +284,14 @@ public final class MainActivity extends Activity {
             target.setVisibility(requestId == 0 ? View.GONE : View.VISIBLE);
             updateElapsed();
         });
-        if (draft != null) {
-            add(header, button(this, "Незакрытые задачи на завтра", false, () -> openDraft(draft.id)), 12);
+        if (!backgrounds.isEmpty()) {
+            add(header, text(this, "Фоновые отметки", 17, INK, true), 14);
+            add(header, backgroundControls(backgrounds, runningBackgrounds), 6);
         }
-        if (hasDetachedTasks) add(header, button(this, "Списки задач из удалённых записей", false,
-                () -> startActivity(new Intent(this, DayTasksActivity.class))), 8);
-        add(header, button(this, "Темы для психолога", false,
-                () -> startActivity(new Intent(this, TopicActivity.class))), 8);
         LinearLayout feedHeading = row(this);
         weight(feedHeading, text(this, "Лента событий", 21, INK, true));
         feedHeading.addView(iconAction(R.drawable.ic_add, "Добавить запись", () -> editEntry(0)));
-        add(header, feedHeading, 22);
+        add(header, feedHeading, 9);
         if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
         gap(header, 12);
         updateElapsed();
@@ -291,12 +300,29 @@ public final class MainActivity extends Activity {
         more.setEnabled(true);
         history.entries = entries.subList(0, Math.min(entries.size(), limit));
         history.notifyDataSetChanged();
+        if (revealId > 0) {
+            for (int i = 0; i < history.entries.size(); i++) {
+                if (history.entries.get(i).id == revealId) {
+                    scrollPosition = journal.getHeaderViewsCount() + i;
+                    scrollTop = 0;
+                    break;
+                }
+            }
+            revealId = 0;
+        }
         journal.setSelectionFromTop(scrollPosition, scrollTop);
         visibleState = true;
     }
 
     private void editEntry(long id) {
-        startActivity(new Intent(this, EntryEditorActivity.class).putExtra(EntryEditorActivity.ENTRY_ID, id));
+        startActivityForResult(new Intent(this, EntryEditorActivity.class).putExtra(EntryEditorActivity.ENTRY_ID, id), EDIT_ENTRY);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EDIT_ENTRY || result != RESULT_OK) return;
+        revealId = data == null ? 0 : data.getLongExtra(EntryEditorActivity.ENTRY_ID, 0);
+        toast(revealId == 0 ? "Запись удалена" : "Запись сохранена");
     }
 
     private ImageButton iconAction(int icon, String description, Runnable action) {
@@ -319,25 +345,72 @@ public final class MainActivity extends Activity {
 
     private View activeCard() {
         LinearLayout box = card(this);
-        elapsed = null;
-        countdown = null;
-        if (active == null) {
-            add(box, text(this, "Таймер остановлен", 18, INK, true), 0);
-            return box;
-        }
+        pad(box, 14, 11);
+        box.setBackground(bg(0xff164c3d, 0, 16, this));
         Entry current = active;
-        box.setBackground(bg(MINT, LINE, 20, this));
-        add(box, label(this, "●  Сейчас идёт"), 0);
-        add(box, text(this, activityName(current.type) + (current.subcategoryName == null ? "" : " · " + current.subcategoryName), 22, INK, true), 7);
-        elapsed = text(this, "", 26, GREEN, true);
-        add(box, elapsed, 6);
-        countdown = label(this, "");
-        countdown.setVisibility(View.GONE);
-        add(box, countdown, 4);
-        if (hasComment(current)) add(box, text(this, current.comment, 15, INK, false), 10);
-        add(box, button(this, hasComment(current) ? "Изменить комментарий" : "Добавить комментарий",
-                false, () -> editComment(current)), 10);
+        LinearLayout top = row(this);
+        LinearLayout details = column(this);
+        add(details, text(this, "Сейчас идёт", 12, 0xffc4dcce, false), 0);
+        String name = activityName(current.type) + (current.subcategoryName == null ? "" : " · " + current.subcategoryName);
+        add(details, text(this, name, 20, WHITE, true), 2);
+        weight(top, details);
+        top.addView(button(this, "Стоп", false, () -> switchActivity(current.type)));
+        add(box, top, 0);
+        LinearLayout bottom = row(this);
+        LinearLayout time = column(this);
+        elapsed = text(this, "", 23, WHITE, true);
+        add(time, elapsed, 0);
+        countdown = text(this, "", 13, 0xffdeeddf, false);
+        add(time, countdown, 1);
+        weight(bottom, time);
+        String action = hasComment(current) ? "Изменить комментарий" : "Добавить комментарий";
+        TextView comment = button(this, "Комментарий", false, () -> editComment(current));
+        comment.setContentDescription(action);
+        comment.setTextColor(WHITE);
+        comment.setTextSize(13);
+        comment.setBackground(new RippleDrawable(ColorStateList.valueOf(0x30ffffff), bg(0xff306454,0,12,this), null));
+        bottom.addView(comment);
+        add(box, bottom, 3);
+        if (hasComment(current)) add(box, text(this, current.comment, 14, WHITE, false), 5);
         return box;
+    }
+
+    private View backgroundControls(List<Category> categories, List<Entry> running) {
+        Map<String, Entry> byType = new HashMap<>();
+        for (Entry e : running) byType.put(e.type, e);
+        LinearLayout actions = column(this);
+        for (Category category : categories) {
+            Entry session = byType.get(category.type);
+            String since = session == null ? "" : "  ·  с " + Instant.ofEpochMilli(session.startTs)
+                    .atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm", RU));
+            android.widget.Switch toggle = new android.widget.Switch(this);
+            toggle.setText(category.name + since);
+            toggle.setTextColor(INK);
+            toggle.setTextSize(16);
+            toggle.setChecked(session != null);
+            toggle.setMinHeight(dp(this, 48));
+            pad(toggle, 12, 4);
+            toggle.setBackground(bg(session == null ? WHITE : MINT, LINE, 12, this));
+            toggle.setContentDescription((session == null ? "Начать отметку · " : "Завершить отметку · ") + category.name);
+            toggle.setOnCheckedChangeListener((view, checked) -> {
+                view.setEnabled(false);
+                Context c = getApplicationContext();
+                JOURNAL_WORK.execute(() -> {
+                    try {
+                        boolean changed = Journal.get(c).dao().toggleBackground(category.type, session == null ? 0 : session.id,
+                                System.currentTimeMillis());
+                        if (changed) Tracker.afterHistoryChange(c);
+                    } catch (RuntimeException error) {
+                        Log.w(TAG, "Updating background interval", error);
+                        main.post(() -> { if (resumed) toast("Не удалось изменить фоновую отметку"); });
+                    } finally {
+                        main.post(() -> { if (resumed) refresh(); });
+                    }
+                });
+            });
+            add(actions, toggle, actions.getChildCount() == 0 ? 0 : 4);
+        }
+        return actions;
     }
 
     private View activityGrid(List<Category> categories) {
@@ -353,14 +426,20 @@ public final class MainActivity extends Activity {
             Category category = categories.get(i);
             boolean running = active != null && active.type.equals(category.type);
             boolean pick = subjectTypes.contains(category.type);
-            TextView control = button(this, (running ? "■" : "▶") + "  " + category.name + (pick ? "  ›" : ""),
+            TextView control = button(this, category.name + (pick ? "  ›" : running ? "  ■" : ""),
                     running, () -> {
                 if (pick) {
                     notificationPromptPending = true;
                     startActivity(SubcategoryPicker.intent(this, category.type, active == null ? 0 : active.id, journalRevision));
                 } else switchActivity(category.type);
             });
-            control.setMinHeight(dp(this, 72));
+            control.setMinHeight(dp(this, 48));
+            control.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            if (!running) control.setBackground(new RippleDrawable(ColorStateList.valueOf(0x20216b58), bg(WHITE, LINE, 12, this), null));
+            android.graphics.drawable.GradientDrawable dot = bg(category.color, 0, 4, this);
+            dot.setBounds(0, 0, dp(this, 8), dp(this, 8));
+            control.setCompoundDrawables(dot, null, null, null);
+            control.setCompoundDrawablePadding(dp(this, 8));
             control.setContentDescription((pick ? "Выбрать подкатегорию · " : running ? "Остановить " : "Запустить ") + category.name);
             control.setEnabled(!switching);
             activityButtons.add(control);
@@ -449,7 +528,7 @@ public final class MainActivity extends Activity {
         commentDialog.setOnDismissListener(dialog -> {
             commentDialog = null;
             commentInput = null;
-            if (resumed && !isFinishing()) offerDraftOrPermission();
+            if (resumed && !isFinishing()) offerNotificationPermission();
         });
         commentDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         input.requestFocus();
@@ -485,22 +564,12 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void offerDraftOrPermission() {
+    private void offerNotificationPermission() {
         if (commentDialog != null) return;
-        if (pendingDraft != null && !getPreferences(MODE_PRIVATE)
-                .getBoolean("offeredDraft." + pendingDraft.id, false)) {
-            openDraft(pendingDraft.id);
-            return;
-        }
         if (notificationPromptPending || active != null) {
             notificationPromptPending = false;
             requestNotifications();
         }
-    }
-
-    private void openDraft(long phaseId) {
-        getPreferences(MODE_PRIVATE).edit().putBoolean("offeredDraft." + phaseId, true).apply();
-        startActivity(new Intent(this, DayTasksActivity.class).putExtra("phaseId", phaseId));
     }
 
     private void requestNotifications() {
@@ -534,7 +603,6 @@ public final class MainActivity extends Activity {
     private final class HistoryRow extends LinearLayout {
         private final TextView name;
         private final TextView range;
-        private final TextView phase;
         private final TextView comment;
         private final ImageButton edit;
         private Entry entry;
@@ -545,8 +613,6 @@ public final class MainActivity extends Activity {
             LinearLayout box = card(MainActivity.this);
             name = text(MainActivity.this, "", 17, INK, true);
             range = label(MainActivity.this, "");
-            phase = button(MainActivity.this, "Закрытие дня · фаза 1", false, () -> openDraft(entry.id));
-            phase.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             comment = text(MainActivity.this, "", 15, INK, false);
             LinearLayout titleRow = row(MainActivity.this);
             weight(titleRow, name);
@@ -554,7 +620,6 @@ public final class MainActivity extends Activity {
             titleRow.addView(edit);
             add(box, titleRow, 0);
             add(box, range, 5);
-            add(box, phase, 8);
             add(box, comment, 8);
             add(this, box, 0);
             gap(this, 10);
@@ -565,13 +630,13 @@ public final class MainActivity extends Activity {
             String category = activityName(entry.type);
             String title = entry.subcategoryName == null || entry.subcategoryName.isEmpty()
                     ? category : category + " · " + entry.subcategoryName;
-            name.setText(title);
+            Category owner = categoriesByType.get(entry.type);
+            name.setText(owner != null && owner.background ? title + " · Фон" : title);
             ZoneId zone = ZoneId.systemDefault();
             var start = Instant.ofEpochMilli(entry.startTs).atZone(zone);
             var end = Instant.ofEpochMilli(entry.endTs).atZone(zone);
             range.setText(DATE_TIME.format(start) + " — "
                     + (start.toLocalDate().equals(end.toLocalDate()) ? TIME.format(end) : DATE_TIME.format(end)));
-            phase.setVisibility(entry.phaseOne ? View.VISIBLE : View.GONE);
             boolean hasText = hasComment(entry);
             comment.setVisibility(hasText ? View.VISIBLE : View.GONE);
             comment.setText(entry.comment);

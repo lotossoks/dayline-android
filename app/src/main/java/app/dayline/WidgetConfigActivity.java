@@ -34,7 +34,7 @@ public final class WidgetConfigActivity extends Activity {
     private final Map<String, CheckBox> choices = new LinkedHashMap<>();
     private LinearLayout list;
     private TextView save;
-    private TextView count;
+    private TextView count, instructions;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -54,7 +54,8 @@ public final class WidgetConfigActivity extends Activity {
         pad(content, 20, 20);
         content.setBackgroundColor(BG);
         add(content, text(this, compact ? "Компактный виджет Dayline" : "Виджет Dayline", 26, INK, true), 0);
-        add(content, label(this, "Выберите от " + minimum + " до 6 занятий для рабочего стола"), 10);
+        instructions = label(this, "");
+        add(content, instructions, 10);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -102,6 +103,11 @@ public final class WidgetConfigActivity extends Activity {
 
     private void render(List<Category> categories, Set<String> initial) {
         list.removeAllViews();
+        minimum = Math.max(1, Math.min(categories.size(), compact ? 1 : TimerWidget.MIN_CATEGORIES));
+        int maximum = Math.min(categories.size(), TimerWidget.MAX_CATEGORIES);
+        instructions.setText(categories.isEmpty() ? "Добавьте занятие в настройках Dayline."
+                : minimum == maximum ? "Выберите занятия для рабочего стола"
+                : "Выберите от " + minimum + " до " + maximum + " занятий для рабочего стола");
         choices.clear();
         selected.clear();
         for (Category category : categories) {

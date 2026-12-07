@@ -8,7 +8,6 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
-    <uses-permission android:name="android.permission.INTERNET" />
     <application android:name=".DaylineApp" android:theme="@style/AppTheme" android:label="Dayline" android:icon="@drawable/ic_launcher"
         android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
@@ -23,8 +22,9 @@
         <activity android:name=".SubcategorySettings" android:exported="false" />
         <activity android:name=".SubcategoryPicker" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="app.dayline.picker" android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar" />
-        <activity android:name=".DayTasksActivity" android:exported="false" />
-        <activity android:name=".TopicActivity" android:exported="false" />
+        <activity android:name=".CategoryEditorActivity" android:exported="false" />
+        <activity android:name=".CategorySettingsActivity" android:exported="false" />
+        <activity android:name=".StatsActivity" android:exported="false" />
         <activity android:name=".BreakActivity" android:exported="false" />
         <activity android:name=".WidgetConfigActivity" android:exported="true"
             android:taskAffinity="app.dayline.widgetconfig" android:excludeFromRecents="true">

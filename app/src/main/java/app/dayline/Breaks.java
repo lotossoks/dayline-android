@@ -210,7 +210,8 @@ public final class Breaks {
                 return true;
             });
         }
-        return false;
+        // The user can remove every break category. Taking a break then pauses tracking.
+        return subject == null && Tracker.switchTo(context, evaluation.active().type(), evaluation.active().id(), evaluation.now());
     }
 
     record Evaluation(State state, Activity active, String label, int threshold,

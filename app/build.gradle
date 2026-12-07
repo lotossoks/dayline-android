@@ -11,8 +11,8 @@ android {
         applicationId 'app.dayline'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '2.1.0'
+        versionCode 7
+        versionName '2.2.0'
         testInstrumentationRunner 'app.dayline.DaylineInstrumentation'
         javaCompileOptions {
             annotationProcessorOptions {
@@ -42,7 +42,6 @@ android {
 
 dependencies {
     implementation 'androidx.work:work-runtime:2.9.1'
-    implementation 'com.google.android.gms:play-services-auth:21.4.0'
     implementation 'androidx.room:room-runtime:2.6.1'
     annotationProcessor 'androidx.room:room-compiler:2.6.1'
 }

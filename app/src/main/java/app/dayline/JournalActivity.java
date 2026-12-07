@@ -19,9 +19,10 @@ abstract class JournalActivity extends Activity {
         root.setBackgroundColor(BG);
         LinearLayout header = row(this);
         pad(header, 16, 10);
-        header.addView(button(this, "Назад", false, this::finish));
-        TextView caption = text(this, title, 22, INK, true);
-        pad(caption, 12, 0);
+        boolean rootScreen = Navigation.isRoot(this);
+        if (!rootScreen) header.addView(button(this, "Назад", false, this::finish));
+        TextView caption = text(this, title, rootScreen ? 26 : 22, INK, true);
+        pad(caption, rootScreen ? 2 : 12, 0);
         weight(header, caption);
         add(root, header, 0);
         ScrollView scroll = new ScrollView(this);
@@ -29,7 +30,8 @@ abstract class JournalActivity extends Activity {
         body.setFocusableInTouchMode(true);
         pad(body, 16, 10);
         scroll.addView(body);
-        root.addView(scroll);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        if (rootScreen) add(root, Navigation.bar(this), 0);
         setContentView(root);
     }
 
