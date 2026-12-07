@@ -358,6 +358,7 @@ final class JournalSmoke {
         tap(find("Add to home screen") != null ? "Add to home screen" : "Добавить на главный экран");
         context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         tap("Запустить Работа"); await(() -> active("work"), "launcher starts journal");
+        await(() -> find("Остановить Работа") != null, "launcher shows the updated widget before switching");
         tap("Запустить Отдых"); await(() -> active("break"), "launcher switches journal");
         AccessibilityNodeInfo root = test.getUiAutomation().getRootInActiveWindow();
         if (root == null || context.getPackageName().contentEquals(root.getPackageName())) throw new AssertionError("widget opened app");
@@ -367,6 +368,7 @@ final class JournalSmoke {
         tap("Запустить Чтение");
         await(() -> dao.active() != null && "Чтение".equals(dao.category(dao.active().type).name), "custom widget choice");
         tap("Остановить Чтение"); await(() -> dao.active() == null, "stop custom category");
+        await(() -> find("Запустить Чтение") != null, "launcher shows stopped timer before opening subjects");
 
         tap("Выбрать подкатегорию · Учёба");
         tap("▶  Матан");
