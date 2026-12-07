@@ -4,13 +4,19 @@ import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.Spinner;
 import android.widget.TextView;
 import java.time.Instant;
@@ -39,13 +45,14 @@ public final class EntryEditorActivity extends JournalActivity {
     private Long subjectId;
     private int subjectRequest;
     private boolean subjectRequired;
-    private LinearLayout subjectRow;
+    private LinearLayout categoryRow, subjectRow;
+    private boolean mark;
     private Boundary start, end;
     private EditText comment;
     private TextView save, delete, error;
     private AlertDialog picker;
     private AlertDialog confirmation;
-    private CompletableFuture<Void> pending;
+    private CompletableFuture<Long> pending;
 
     private record Data(List<Category> categories, Entry entry) {}
 
@@ -56,7 +63,7 @@ public final class EntryEditorActivity extends JournalActivity {
         draft = saved == null ? null : saved.getBundle("draft");
         zone = draft == null ? ZoneId.systemDefault() : ZoneId.of(draft.getString("zone"));
         @SuppressWarnings("unchecked")
-        CompletableFuture<Void> writing = (CompletableFuture<Void>) getLastNonConfigurationInstance();
+        CompletableFuture<Long> writing = (CompletableFuture<Long>) getLastNonConfigurationInstance();
         if (writing != null) {
             awaitWrite(writing);
         } else {
@@ -67,7 +74,7 @@ public final class EntryEditorActivity extends JournalActivity {
     private void load() {
         background(() -> {
             JournalDao dao = Journal.get(this).dao();
-            return new Data(dao.categories(), id == 0 ? null : dao.entry(id));
+            return new Data(dao.allCategories(), id == 0 ? null : dao.entry(id));
         }, data -> {
             original = data.entry();
             if (id != 0 && (original == null || original.endTs == null)) {
@@ -88,24 +95,25 @@ public final class EntryEditorActivity extends JournalActivity {
         subjectId = draft == null ? (original == null ? null : original.subcategoryId)
                 : (draft.containsKey("subject") ? Long.valueOf(draft.getLong("subject")) : null);
 
+        mark = draft != null && draft.containsKey("mark") ? draft.getBoolean("mark")
+                : categories.stream().anyMatch(item -> item.type.equals(type) && item.background);
         LinearLayout fields = card(this);
         add(body, fields, 0);
-        add(fields, label(this, "Категория"), 0);
-        List<String> names = new ArrayList<>();
-        names.add("Выберите категорию");
-        int selected = 0;
-        for (Category category : categories) {
-            names.add(category.name);
-            if (category.type.equals(type)) selected = names.size() - 1;
-        }
-        Spinner category = spinner(names);
-        category.setSelection(selected);
-        add(fields, category, 2);
-
+        RadioGroup kind = new RadioGroup(this);
+        kind.setOrientation(LinearLayout.HORIZONTAL);
+        kind.setBackground(bg(MINT, 0, 14, this));
+        pad(kind, 3, 3);
+        RadioButton activity = kindOption(kind, "Занятие");
+        RadioButton background = kindOption(kind, "Фоновая отметка");
+        kind.check((mark ? background : activity).getId());
+        add(fields, kind, 0);
+        categoryRow = column(this);
+        add(fields, categoryRow, 12);
         subjectRow = column(this);
         add(fields, subjectRow, 0);
-        start = new Boundary(fields, "Начало", "начала", original == null ? null : original.startTs);
-        end = new Boundary(fields, "Окончание", "окончания", original == null ? null : original.endTs);
+        LocalDate today = LocalDate.now(zone);
+        start = new Boundary(fields, "Начало", "начала", original == null ? null : original.startTs, today);
+        end = new Boundary(fields, "Окончание", "окончания", original == null ? null : original.endTs, today);
 
         String note = draft == null ? (original == null ? "" : original.comment) : draft.getString("comment");
         comment = input(this, "Комментарий", note, true);
@@ -123,17 +131,71 @@ public final class EntryEditorActivity extends JournalActivity {
             add(body, delete, 8);
         }
 
-        category.setOnItemSelectedListener(onSelect(position -> {
-            String next = position == 0 ? null : categories.get(position - 1).type;
-            if (!Objects.equals(type, next)) {
-                error.setVisibility(View.GONE);
-                type = next;
-                subjectId = null;
-                loadSubjects();
-            }
-        }));
-        loadSubjects();
+        kind.setOnCheckedChangeListener((group, checked) -> {
+            mark = checked == background.getId();
+            type = null;
+            subjectId = null;
+            error.setVisibility(View.GONE);
+            showCategories(categories);
+        });
+        showCategories(categories);
         if (draft != null && draft.getBoolean("confirmDelete") && id != 0) confirmDelete();
+    }
+
+    private RadioButton kindOption(RadioGroup group, String title) {
+        RadioButton field = new RadioButton(this);
+        field.setId(View.generateViewId());
+        field.setText(title);
+        field.setButtonDrawable(null);
+        field.setGravity(Gravity.CENTER);
+        field.setTextSize(14);
+        field.setMinHeight(dp(this, 48));
+        pad(field, 4, 2);
+        int[] checked = {android.R.attr.state_checked};
+        field.setTextColor(new ColorStateList(new int[][]{checked, {}}, new int[]{WHITE, GREEN}));
+        StateListDrawable shape = new StateListDrawable();
+        shape.addState(checked, bg(GREEN, 0, 12, this));
+        shape.addState(new int[0], bg(0, 0, 12, this));
+        field.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40216b58), shape, null));
+        group.addView(field, new RadioGroup.LayoutParams(0, -2, 1));
+        return field;
+    }
+
+    private void showCategories(List<Category> categories) {
+        categoryRow.removeAllViews();
+        add(categoryRow, label(this, mark ? "Отметка" : "Категория"), 0);
+        List<String> names = new ArrayList<>();
+        List<String> types = new ArrayList<>();
+        names.add(mark ? "Выберите отметку" : "Выберите категорию");
+        types.add(null);
+        for (Category item : categories) {
+            if (item.background != mark || (item.archived && (original == null || !item.type.equals(original.type)))) continue;
+            names.add(item.archived ? item.name + " (удалена)" : item.name);
+            types.add(item.type);
+        }
+        int selected = types.indexOf(type);
+        if (selected < 0) {
+            type = null;
+            subjectId = null;
+            selected = 0;
+        }
+        Spinner field = spinner(names);
+        field.setSelection(selected);
+        add(categoryRow, field, 2);
+        field.setOnItemSelectedListener(onSelect(position -> {
+            if (field.getParent() != categoryRow) return;
+            String next = types.get(position);
+            if (Objects.equals(type, next)) return;
+            error.setVisibility(View.GONE);
+            type = next;
+            subjectId = original != null && original.type.equals(next) ? original.subcategoryId : null;
+            loadSubjects();
+        }));
+        if (types.size() == 1) {
+            field.setEnabled(false);
+            add(categoryRow, label(this, mark ? "Добавьте фоновую отметку в настройках." : "Добавьте категорию в настройках."), 4);
+        }
+        loadSubjects();
     }
 
     private Spinner spinner(List<String> names) {
@@ -160,8 +222,9 @@ public final class EntryEditorActivity extends JournalActivity {
         subjectRow.removeAllViews();
         subjectRow.setVisibility(View.GONE);
         String selectedType = type;
-        save.setEnabled(selectedType == null);
-        if (selectedType == null) return;
+        boolean needsSubjects = !mark && selectedType != null;
+        save.setEnabled(!needsSubjects && pending == null);
+        if (!needsSubjects) return;
         background(() -> Journal.get(this).dao().subcategories(selectedType), choices -> {
             if (request != subjectRequest) return;
             showSubjects(choices);
@@ -188,7 +251,7 @@ public final class EntryEditorActivity extends JournalActivity {
             int index = ids.indexOf(original.subcategoryId);
             if (index == -1) {
                 ids.add(original.subcategoryId);
-                names.add(original.subcategoryName);
+                names.add(original.subcategoryName == null ? "Архивная подкатегория" : original.subcategoryName);
             } else if (original.subcategoryName != null) {
                 names.set(index, original.subcategoryName);
             }
@@ -218,9 +281,10 @@ public final class EntryEditorActivity extends JournalActivity {
         private LocalTime time;
         private ZoneOffset originalOffset;
 
-        Boundary(LinearLayout fields, String title, String name, Long originalMillis) {
+        Boundary(LinearLayout fields, String title, String name, Long originalMillis, LocalDate today) {
             this.key = title;
             this.name = name;
+            date = today;
             if (originalMillis != null) {
                 var originalTime = Instant.ofEpochMilli(originalMillis).atZone(zone);
                 originalOffset = originalTime.getOffset();
@@ -229,7 +293,7 @@ public final class EntryEditorActivity extends JournalActivity {
             }
             if (draft != null) {
                 String savedDate = draft.getString(key + "Date"), savedTime = draft.getString(key + "Time");
-                date = savedDate == null ? null : LocalDate.parse(savedDate);
+                if (savedDate != null) date = LocalDate.parse(savedDate);
                 time = savedTime == null ? null : LocalTime.parse(savedTime);
             }
             add(fields, label(EntryEditorActivity.this, title), 16);
@@ -302,7 +366,7 @@ public final class EntryEditorActivity extends JournalActivity {
     private void saveEntry() {
         if (pending != null) return;
         try {
-            if (type == null) throw new IllegalArgumentException("Выберите категорию занятия");
+            if (type == null) throw new IllegalArgumentException(mark ? "Выберите фоновую отметку" : "Выберите категорию занятия");
             if (subjectRequired && subjectId == null) throw new IllegalArgumentException("Выберите подкатегорию занятия");
             long from = start.millis(), until = end.millis();
             boolean originalPoint = original != null && from == original.startTs && until == original.endTs;
@@ -327,6 +391,7 @@ public final class EntryEditorActivity extends JournalActivity {
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить запись", (d, which) -> commit(dao -> {
                     if (!dao.deleteClosed(id)) throw new IllegalStateException("Запись больше недоступна");
+                    return 0L;
                 })).create();
         confirmation.setOnDismissListener(d -> confirmation = null);
         confirmation.show();
@@ -338,23 +403,25 @@ public final class EntryEditorActivity extends JournalActivity {
         error.setVisibility(View.VISIBLE);
     }
 
-    private void commit(java.util.function.Consumer<JournalDao> action) {
+    private void commit(java.util.function.ToLongFunction<JournalDao> action) {
         if (pending != null) return;
         save.setEnabled(false);
         if (delete != null) delete.setEnabled(false);
         Context app = getApplicationContext();
-        awaitWrite(CompletableFuture.runAsync(() -> {
-            action.accept(Journal.get(app).dao());
+        awaitWrite(CompletableFuture.supplyAsync(() -> {
+            long saved = action.applyAsLong(Journal.get(app).dao());
             Tracker.afterHistoryChange(app);
+            return saved;
         }));
     }
 
-    private void awaitWrite(CompletableFuture<Void> writing) {
+    private void awaitWrite(CompletableFuture<Long> writing) {
         pending = writing;
-        writing.whenComplete((ignored, failure) -> runOnUiThread(() -> {
+        writing.whenComplete((saved, failure) -> runOnUiThread(() -> {
             if (isDestroyed() || isFinishing()) return;
             pending = null;
             if (failure == null) {
+                setResult(RESULT_OK, saved == 0 ? null : new Intent().putExtra(ENTRY_ID, saved.longValue()));
                 finish();
                 return;
             }
@@ -377,6 +444,7 @@ public final class EntryEditorActivity extends JournalActivity {
             draft = new Bundle();
             draft.putString("zone", zone.getId());
             draft.putString("type", type);
+            draft.putBoolean("mark", mark);
             if (subjectId != null) draft.putLong("subject", subjectId);
             start.saveTo(draft);
             end.saveTo(draft);

@@ -18,12 +18,24 @@ public final class SubcategorySettings extends JournalActivity {
 
     private void load() {
         JournalDao dao = Journal.get(this).dao();
-        background(() -> dao.subcategories(type), items -> {
+        background(() -> {
+            Category parent = dao.category(type);
+            return parent == null || parent.archived || parent.background ? null : dao.subcategories(type);
+        }, items -> {
+            if (items == null) {
+                message("Категория недоступна");
+                finish();
+                return;
+            }
             body.removeAllViews();
             add(body, text(this, getIntent().getStringExtra("name"), 20, INK, true), 2);
-            for (Subcategory item : items)
-                add(body, button(this, item.name, false, () -> edit(item)), 6);
             add(body, button(this, "Добавить подкатегорию", true, () -> edit(null)), 12);
+            if (!items.isEmpty()) {
+                LinearLayout list = card(this);
+                pad(list, 12, 4);
+                add(body, list, 12);
+                for (Subcategory item : items) SettingsRows.link(list, item.name, null, null, () -> edit(item));
+            }
         });
     }
 
@@ -37,6 +49,7 @@ public final class SubcategorySettings extends JournalActivity {
                 .setView(content).setPositiveButton("Сохранить", null).setNegativeButton("Отмена", null);
         if (item != null) builder.setNeutralButton("Убрать из списка", (d, w) -> confirmArchive(item));
         AlertDialog dialog = builder.show();
+        if (item != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(RED);
         TextView save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         save.setOnClickListener(v -> {
             String name = input.getText().toString().trim();
@@ -51,12 +64,13 @@ public final class SubcategorySettings extends JournalActivity {
     }
 
     private void confirmArchive(Subcategory item) {
-        new AlertDialog.Builder(this).setTitle("Убрать «" + item.name + "» из списка?")
+        AlertDialog confirmation = new AlertDialog.Builder(this).setTitle("Убрать «" + item.name + "» из списка?")
                 .setMessage("Прошлые записи с этим названием сохранятся.")
                 .setNegativeButton("Отмена", null).setPositiveButton("Убрать", (d, w) -> background(() -> {
                     Journal.get(this).dao().archiveSubcategory(item.id);
                     Tracker.notifyViews(this);
                     return true;
                 }, done -> load())).show();
+        confirmation.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(RED);
     }
 }

@@ -183,14 +183,15 @@ public final class BreakSliderChecks {
         Activity settings = instrumentation.startActivitySync(new Intent(context, SettingsActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         try {
+            check(awaitNode("Категории").performAction(AccessibilityNodeInfo.ACTION_CLICK), "open category list");
             String name = dao.category("work").name;
             for (boolean enabled : new boolean[]{false, true}) {
                 check(awaitNode(name).performAction(AccessibilityNodeInfo.ACTION_CLICK), "open category settings");
-                AccessibilityNodeInfo toggle = awaitNode("Напоминать о перерыве");
+                AccessibilityNodeInfo toggle = reachableNode("Напоминать о перерыве");
                 check(toggle.isChecked() != enabled, "editor shows the persisted choice");
                 toggle.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
                 check(toggle.performAction(AccessibilityNodeInfo.ACTION_CLICK), "toggle break reminders");
-                check(awaitNode("Сохранить").performAction(AccessibilityNodeInfo.ACTION_CLICK), "save category");
+                check(reachableNode("Сохранить").performAction(AccessibilityNodeInfo.ACTION_CLICK), "save category");
                 await(() -> dao.category("work").remindBreak == enabled && node("Напоминать о перерыве") == null,
                         "category choice saved");
                 await(() -> {
@@ -199,6 +200,7 @@ public final class BreakSliderChecks {
                             && (enabled || timer.when == startedAt);
                 }, "ongoing timer follows the edited category");
             }
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
         } finally {
             instrumentation.runOnMainSync(settings::finish);
         }
@@ -248,6 +250,28 @@ public final class BreakSliderChecks {
         } finally {
             event.recycle();
         }
+    }
+
+    private AccessibilityNodeInfo reachableNode(String label) {
+        AtomicReference<AccessibilityNodeInfo> result = new AtomicReference<>();
+        await(() -> {
+            AccessibilityNodeInfo root = instrumentation.getUiAutomation().getRootInActiveWindow();
+            result.set(find(root, label));
+            if (result.get() != null) return true;
+            AccessibilityNodeInfo scroll = findScrollable(root);
+            if (scroll != null) scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            return false;
+        }, "reachable control: " + label);
+        return result.get();
+    }
+
+    private static AccessibilityNodeInfo findScrollable(AccessibilityNodeInfo node) {
+        if (node == null || node.isScrollable()) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo scroll = findScrollable(node.getChild(i));
+            if (scroll != null) return scroll;
+        }
+        return null;
     }
 
     private AccessibilityNodeInfo awaitNode(String label) {
