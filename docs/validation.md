@@ -8,18 +8,16 @@ adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell am instrument -w app.dayline.test/app.dayline.DaylineInstrumentation
 ~~~
 
-Room-тест создаёт две временные базы. Он проверяет перенос с 1.3, завершение нескольких таймеров, исходные пересечения, быстрое переключение, повторное действие виджета, закрытие дня, черновики и отметку доставки события в календарь. Проверки экспорта читают фактический ACTION_SEND и тело запроса Google Docs, включая индексы UTF-16, потерю подтверждения после успешной вставки, перестановку вкладок и отказ в доступе. Проверка BackupChecks читает копии обеих версий, проверяет сохранение очереди тем и откат при ошибке.
-
-На отдельном разблокированном эмуляторе с Launcher3 можно проверить реальный Calendar Provider, жест отсрочки и работу виджета через системный launcher. Эти режимы добавляют тестовые события в журнал установленного приложения.
+Для сквозной проверки на отдельном эмуляторе с Launcher3 разрешите доступ к календарю и уведомлениям. Тест создаёт временный календарь в системном Android Calendar Provider, добавляет тестовые записи и размещает виджеты на рабочем столе.
 
 ~~~sh
 adb shell pm grant app.dayline android.permission.READ_CALENDAR
 adb shell pm grant app.dayline android.permission.WRITE_CALENDAR
 adb shell pm grant app.dayline android.permission.POST_NOTIFICATIONS
-adb shell am instrument -w -e calendar true -e slider true -e smoke true app.dayline.test/app.dayline.DaylineInstrumentation
+adb shell am instrument -w -e compact true -e editor true -e slider true -e calendar true -e smoke true -e background true -e subjects true app.dayline.test/app.dayline.DaylineInstrumentation
 ~~~
 
-Для проверки передачи в настоящий Google Keep установите Keep и сохраните новый дневной список. Для проверки облачной доставки Календаря и дозаписи Google Docs потребуется тестовый Google-аккаунт и зарегистрированная подпись APK. Добавьте две темы и проверьте их порядок в одном документе, затем повторите синхронизацию.
+В версии 2.2 Room-проверки охватывают архивирование, независимые фоновые интервалы и миграцию журнала. Календарный тест сверяет ID, время и описание опубликованного события после удаления категории. Команда `./scripts/test-core.sh` проверяет в том числе статистику за местный день и неделю, пересечения, переход на летнее и зимнее время и интервалы через полночь.
 
 ## Проверено в версии 2.0.0
 

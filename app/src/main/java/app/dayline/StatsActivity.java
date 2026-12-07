@@ -13,7 +13,6 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import androidx.core.content.ContextCompat;
 import app.dayline.core.JournalStatistics;
 import app.dayline.core.JournalStatistics.CategoryTime;
 import app.dayline.core.JournalStatistics.Period;
@@ -112,13 +111,23 @@ public final class StatsActivity extends JournalActivity {
 
     @Override protected void onResume() {
         super.onResume();
-        IntentFilter filter = new IntentFilter(Tracker.CHANGED);
+        IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_TIME_TICK);
         filter.addAction(Intent.ACTION_DATE_CHANGED);
         filter.addAction(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
-        ContextCompat.registerReceiver(this, changes, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+        registerReceiver(changes, filter);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(changes, new IntentFilter(Tracker.CHANGED), Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerLegacyUpdates();
+        }
         refresh();
+    }
+
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void registerLegacyUpdates() {
+        registerReceiver(changes, new IntentFilter(Tracker.CHANGED), "app.dayline.INTERNAL", null);
     }
 
     @Override protected void onPause() {
@@ -217,7 +226,7 @@ public final class StatsActivity extends JournalActivity {
 
     private void showCategories(Data data, boolean background) {
         LinearLayout section = card(this);
-        TextView heading = text(this, background ? "Фоновые метки" : "Основные занятия", 18, INK, true);
+        TextView heading = text(this, background ? "Фоновые отметки" : "Основные занятия", 18, INK, true);
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         add(section, heading, 0);
         long scale = data.report.tracked();
@@ -248,7 +257,7 @@ public final class StatsActivity extends JournalActivity {
                 add(section, detail, 7);
             }
         }
-        if (empty) add(section, label(this, background ? "За этот период меток нет" : "За этот период занятий нет"), 10);
+        if (empty) add(section, label(this, background ? "За этот период отметок нет" : "За этот период занятий нет"), 10);
         add(results, section, 12);
     }
 
