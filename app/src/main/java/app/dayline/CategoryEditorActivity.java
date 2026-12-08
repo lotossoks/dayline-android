@@ -3,10 +3,17 @@ package app.dayline;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.*;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -22,12 +29,11 @@ public final class CategoryEditorActivity extends JournalActivity {
     private record Swatch(String name, int rgb) {
         @Override public String toString() { return name; }
     }
-    private static final Swatch[] PALETTE = {
-            new Swatch("Зелёный", 0xff216b58), new Swatch("Синий", 0xff3978ae),
-            new Swatch("Фиолетовый", 0xff8757a5), new Swatch("Оранжевый", 0xffce7438),
-            new Swatch("Красный", 0xffbb4b4a), new Swatch("Бирюзовый", 0xff258d8c),
-            new Swatch("Розовый", 0xffc4648c), new Swatch("Серый", 0xff667782)
-    };
+    private boolean automaticColor, assigningColor;
+    private int newCategoryColor;
+    private Map<String, Integer> availableColors = Collections.emptyMap();
+    private boolean hasCalendar;
+    private TextView colorHint;
 
     private String type;
     private boolean fresh, marks;
@@ -55,7 +61,20 @@ public final class CategoryEditorActivity extends JournalActivity {
     }
 
     private void load() {
-        background(() -> fresh ? new Category() : Journal.get(this).dao().category(type), category -> {
+        background(() -> {
+            JournalDao dao = Journal.get(this).dao();
+            if (!fresh) return dao.category(type);
+            Category category = new Category();
+            Set<Integer> used = new HashSet<>();
+            for (Category other : dao.allCategories()) {
+                if (!other.archived) used.add(CalendarPalette.displayRgb(other.color));
+            }
+            category.color = CalendarPalette.SAGE.rgb;
+            for (var option : CalendarPalette.values()) {
+                if (!used.contains(option.rgb)) { category.color = option.rgb; break; }
+            }
+            return category;
+        }, category -> {
             if (category == null || category.archived || (!fresh && category.background != marks)) {
                 message("Этот вариант уже удалён");
                 finish();
@@ -76,11 +95,13 @@ public final class CategoryEditorActivity extends JournalActivity {
         }
         LinearLayout form = card(this);
         add(body, form, body.getChildCount() == 0 ? 0 : 12);
-        String defaultColor = fresh ? "#216B58" : String.format(Locale.ROOT, "#%06X", category.color & 0xffffff);
+        newCategoryColor = category.color;
+        automaticColor = fresh && (draft == null || draft.getBoolean("automaticColor", true));
+        String defaultColor = hex(category.color);
         String hint = marks ? "Название отметки" : "Название категории";
         name = input(this, hint, restored("name", category.name), false);
         calendarTitle = input(this, "Как в приложении", restored("title", category.calendarTitle), false);
-        color = input(this, "#216B58", restored("color", defaultColor), false);
+        color = input(this, "#039BE5", restored("color", defaultColor), false);
         add(form, label(this, "Название"), 0);
         add(form, name, 4);
         add(form, label(this, "Название в календаре"), 12);
@@ -90,6 +111,20 @@ public final class CategoryEditorActivity extends JournalActivity {
         weight(colors, color);
         colors.addView(button(this, "Палитра", false, this::pickColor));
         add(form, colors, 4);
+        colorHint = label(this, "");
+        add(form, colorHint, 4);
+        watch(name, () -> {
+            if (!automaticColor) return;
+            var preset = CalendarPalette.forCategory(name.getText().toString());
+            assigningColor = true;
+            color.setText(hex(preset == null ? newCategoryColor : preset.rgb));
+            assigningColor = false;
+        });
+        watch(color, () -> {
+            if (!assigningColor) automaticColor = false;
+            showColorHint();
+        });
+        loadAccountColors();
         if (!fresh) add(form, label(this, "Новый цвет применится к событиям за сегодня и 6 предыдущих дней."), 4);
         if (!marks) addRoleSettings(form, category);
         save = button(this, "Сохранить", true, this::saveCategory);
@@ -106,12 +141,59 @@ public final class CategoryEditorActivity extends JournalActivity {
         }
     }
 
+    private static String hex(int rgb) { return String.format(Locale.ROOT, "#%06X", rgb & 0xffffff); }
+
+    private static void watch(EditText field, Runnable update) {
+        field.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) { update.run(); }
+        });
+    }
+
+    private void loadAccountColors() {
+        var prefs = SyncWork.prefs(this);
+        long calendar = prefs.getLong("calendarId", -1);
+        String account = prefs.getString("calendarAccount", null);
+        hasCalendar = calendar >= 0 && account != null && CalendarExport.permitted(this);
+        colorHint.setVisibility(View.GONE);
+        if (!hasCalendar) return;
+        background(() -> CalendarExport.palette(this, new CalendarExport.Target(calendar, "", account)),
+                colors -> { availableColors = colors; showColorHint(); }, error -> showColorHint());
+    }
+
+    private void showColorHint() {
+        String input = color.getText().toString().trim();
+        colorHint.setVisibility(View.GONE);
+        if (!hasCalendar || !input.matches("#[0-9A-Fa-f]{6}")) return;
+        int requested = Color.parseColor(input);
+        String key = CalendarPalette.providerKey(requested, availableColors);
+        if (key == null) {
+            colorHint.setText("Цвет отправится, когда Android загрузит палитру календаря.");
+        } else {
+            int actual = CalendarPalette.displayRgb(availableColors.get(key));
+            if (actual == CalendarPalette.displayRgb(requested)) return;
+            colorHint.setText("Ближайший доступный цвет в календаре: " + hex(actual));
+        }
+        colorHint.setVisibility(View.VISIBLE);
+    }
+
     private void pickColor() {
-        ArrayAdapter<Swatch> choices = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, PALETTE) {
+        List<Swatch> swatches = new ArrayList<>();
+        Set<Integer> known = new HashSet<>();
+        for (var option : CalendarPalette.values()) {
+            swatches.add(new Swatch(option.title, option.rgb));
+            known.add(option.rgb);
+        }
+        for (int color : availableColors.values()) {
+            int rgb = CalendarPalette.displayRgb(color);
+            if (known.add(rgb)) swatches.add(new Swatch(hex(rgb), rgb));
+        }
+        ArrayAdapter<Swatch> choices = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, swatches) {
             @Override public View getView(int position, View recycled, android.view.ViewGroup parent) {
                 TextView label = (TextView) super.getView(position, recycled, parent);
                 int size = dp(CategoryEditorActivity.this, 20);
-                var dot = bg(PALETTE[position].rgb, 0, 10, CategoryEditorActivity.this);
+                var dot = bg(swatches.get(position).rgb, 0, 10, CategoryEditorActivity.this);
                 dot.setBounds(0, 0, size, size);
                 label.setCompoundDrawablesRelative(dot, null, null, null);
                 label.setCompoundDrawablePadding(dp(CategoryEditorActivity.this, 12));
@@ -120,7 +202,7 @@ public final class CategoryEditorActivity extends JournalActivity {
         };
         new AlertDialog.Builder(this).setTitle("Цвет в календаре")
                 .setAdapter(choices, (dialog, which) -> {
-                    color.setText(String.format(Locale.ROOT, "#%06X", PALETTE[which].rgb & 0xffffff));
+                    color.setText(hex(swatches.get(which).rgb));
                     color.setError(null);
                 }).setNegativeButton("Отмена", null).show();
     }
@@ -172,7 +254,7 @@ public final class CategoryEditorActivity extends JournalActivity {
         }
         String hex = color.getText().toString().trim();
         if (!hex.matches("#[0-9A-Fa-f]{6}")) {
-            color.setError("Например, #216B58");
+            color.setError("Например, #039BE5");
             color.requestFocus();
             return;
         }
@@ -256,6 +338,7 @@ public final class CategoryEditorActivity extends JournalActivity {
         state.putString("name", name.getText().toString());
         state.putString("title", calendarTitle.getText().toString());
         state.putString("color", color.getText().toString());
+        state.putBoolean("automaticColor", automaticColor);
         if (!marks) {
             state.putString("role", ROLES.get(role.getSelectedItemPosition()));
             state.putBoolean("remind", remind.isChecked());

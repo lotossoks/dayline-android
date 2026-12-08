@@ -52,6 +52,17 @@ public final class SyncWork extends Worker {
         PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(SyncWork.class, 6, TimeUnit.HOURS)
                 .setInputData(input(Kind.CALENDAR)).build();
         manager.enqueueUniquePeriodicWork("recover-CALENDAR", ExistingPeriodicWorkPolicy.KEEP, request);
+        // An existing periodic worker may have hours left before its next run after an upgrade.
+        LOCAL_WRITES.execute(() -> {
+            try {
+                if (!CalendarExport.permitted(c) || Journal.get(c).dao().pendingCalendarColors().isEmpty()) return;
+                OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(SyncWork.class)
+                        .setInputData(input(Kind.CALENDAR)).build();
+                manager.enqueueUniqueWork("pending-calendar-colors", ExistingWorkPolicy.KEEP, repair);
+            } catch (RuntimeException error) {
+                android.util.Log.w("Dayline", "Periodic calendar recovery will retry", error);
+            }
+        });
     }
 
     @NonNull @Override public Result doWork() {
@@ -59,7 +70,10 @@ public final class SyncWork extends Worker {
         if (!"CALENDAR".equals(getInputData().getString("kind"))) return Result.success();
         String statusKey = "status_CALENDAR";
         try {
-            CalendarExport.drain(c);
+            if (!CalendarExport.drain(c)) {
+                prefs(c).edit().putString(statusKey, "События записаны. Ждём палитру календаря и повторим окраску.").apply();
+                return Result.retry();
+            }
             prefs(c).edit().remove(statusKey).apply();
             return Result.success();
         } catch (NeedsSetup e) {

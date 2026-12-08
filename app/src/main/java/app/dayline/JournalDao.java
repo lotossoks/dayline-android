@@ -180,7 +180,15 @@ public abstract class JournalDao {
         return id;
     }
 
-    @Query("UPDATE event SET calendar_color_pending=CASE WHEN type=:type THEN calendar_color_pending ELSE NULL END, type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment, calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL THEN 1 ELSE calendar_pending END WHERE id=:id AND end_ts IS NOT NULL")
+    @Query("""
+            UPDATE event SET calendar_color_pending=CASE WHEN type=:type THEN calendar_color_pending
+                    WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL
+                    THEN (SELECT color FROM category WHERE type=:type) ELSE NULL END,
+                type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment,
+                calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL
+                    THEN 1 ELSE calendar_pending END
+            WHERE id=:id AND end_ts IS NOT NULL
+            """)
     abstract void editClosed(long id, String type, Long subject, String name, long start, long end, String comment);
 
     @Transaction
@@ -342,14 +350,29 @@ public abstract class JournalDao {
             """)
     public abstract void calendarDone(long id, long calendarEventId, String exportedComment);
 
-    @Query("UPDATE event SET calendar_event_id=:remote, exported_start=:start, exported_end=:end, calendar_pending=CASE WHEN type=:type AND subcategory_name IS :name AND start_ts=:start AND end_ts=:end AND comment IS :comment THEN 0 ELSE 1 END WHERE id=:id")
-    abstract int recordExport(long id, long remote, long start, long end, String type, String name, String comment);
+    // Saving the provider ID and deferred color together lets a retry update only the color.
+    // A concurrent edit of the category or its color owns any newer queued intent.
+    @Query("""
+            UPDATE event SET calendar_event_id=:remote, exported_start=:start, exported_end=:end,
+                calendar_pending=CASE WHEN type=:type AND subcategory_name IS :name AND start_ts=:start
+                    AND end_ts=:end AND comment IS :comment THEN 0 ELSE 1 END,
+                calendar_color_pending=CASE WHEN type=:type AND (calendar_color_pending IS NULL
+                    OR calendar_color_pending=:requestedColor)
+                    THEN :deferredColor ELSE calendar_color_pending END
+            WHERE id=:id
+            """)
+    abstract int recordExport(long id, long remote, long start, long end, String type, String name, String comment,
+                              Integer requestedColor, Integer deferredColor);
     @Query("UPDATE calendar_removal SET remote=:remote, start=:start, end=:end WHERE id=:id")
     abstract void recordRemovedExport(long id, long remote, long start, long end);
-    @Transaction
     public void acknowledgeExport(Entry exported, long remote) {
+        acknowledgeExport(exported, remote, null, false);
+    }
+
+    @Transaction
+    void acknowledgeExport(Entry exported, long remote, Integer requestedColor, boolean awaitPalette) {
         if (recordExport(exported.id, remote, exported.startTs, exported.endTs, exported.type,
-                exported.subcategoryName, exported.comment) == 0)
+                exported.subcategoryName, exported.comment, requestedColor, awaitPalette ? requestedColor : null) == 0)
             recordRemovedExport(exported.id, remote, exported.startTs, exported.endTs);
     }
 

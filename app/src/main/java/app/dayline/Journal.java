@@ -6,9 +6,10 @@ import androidx.room.Database;
 import androidx.room.Room;
 import androidx.room.RoomDatabase;
 import androidx.sqlite.db.SupportSQLiteDatabase;
+import java.time.Clock;
 
 @Database(entities = {Category.class, Entry.class, JournalMetric.class, DayDraft.class,
-        TopicRow.class, BreakReminderRow.class, Subcategory.class, CalendarRemoval.class, ForegroundRevision.class}, version = 4)
+        TopicRow.class, BreakReminderRow.class, Subcategory.class, CalendarRemoval.class, ForegroundRevision.class}, version = 5)
 public abstract class Journal extends RoomDatabase {
     private static Journal instance;
 
@@ -20,13 +21,18 @@ public abstract class Journal extends RoomDatabase {
     }
 
     static Journal open(Context context, String name) {
+        return open(context, name, Clock.systemDefaultZone());
+    }
+
+    static Journal open(Context context, String name, Clock clock) {
         return Room.databaseBuilder(context.getApplicationContext(), Journal.class, name)
-                .addMigrations(new LegacyJournalMigration(), new JournalUpgrade(), new JournalUpgradeV4())
+                .addMigrations(new LegacyJournalMigration(), new JournalUpgrade(), new JournalUpgradeV4(), new JournalUpgradeV5(clock))
                 .addCallback(new Callback() {
                     @Override public void onCreate(@NonNull SupportSQLiteDatabase db) {
                         seedCategories(db);
                         JournalUpgrade.configureCategories(db);
                         JournalUpgradeV4.seedOffice(db);
+                        JournalUpgradeV5.applyCategoryColors(db);
                         JournalUpgradeV4.initializeRevision(db);
                     }
                 })

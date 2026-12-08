@@ -23,6 +23,7 @@ public final class JournalChecks {
         JournalChecks test = new JournalChecks();
         test.migration(context);
         test.upgradeV3(context);
+        test.upgradeV4(context);
         test.switches(context);
         test.backgroundsAndArchive(context);
         test.foregroundCommands(context);
@@ -80,22 +81,27 @@ public final class JournalChecks {
         return id;
     }
 
+    private SupportSQLiteOpenHelper oldJournal(Context context, String name, int version) {
+        try (Store old = new Store(context, name)) {
+            old.getWritableDatabase();
+        }
+        SupportSQLiteOpenHelper.Callback upgrade = new SupportSQLiteOpenHelper.Callback(version) {
+            @Override public void onCreate(SupportSQLiteDatabase db) { throw new AssertionError(); }
+            @Override public void onUpgrade(SupportSQLiteDatabase db, int oldVersion, int newVersion) {
+                new LegacyJournalMigration().migrate(db);
+                new JournalUpgrade().migrate(db);
+                if (newVersion >= 4) new JournalUpgradeV4().migrate(db);
+            }
+        };
+        return new FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(upgrade).build());
+    }
+
     private void upgradeV3(Context context) {
         String name = "upgrade-v3-test.db";
         context.deleteDatabase(name);
         try {
-            try (Store old = new Store(context, name)) {
-                old.getWritableDatabase();
-            }
-            SupportSQLiteOpenHelper.Callback toV3 = new SupportSQLiteOpenHelper.Callback(3) {
-                @Override public void onCreate(SupportSQLiteDatabase db) { throw new AssertionError(); }
-                @Override public void onUpgrade(SupportSQLiteDatabase db, int oldVersion, int newVersion) {
-                    new LegacyJournalMigration().migrate(db);
-                    new JournalUpgrade().migrate(db);
-                }
-            };
-            try (SupportSQLiteOpenHelper helper = new FrameworkSQLiteOpenHelperFactory().create(
-                    SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(toV3).build())) {
+            try (SupportSQLiteOpenHelper helper = oldJournal(context, name, 3)) {
                 SupportSQLiteDatabase db = helper.getWritableDatabase();
                 Journal.insertCategory(db, "office", "В офисе", Category.WORK, 0xff123456);
                 Journal.insertCategory(db, "office-2", "Филиал", Category.OTHER, 0xff112233);
@@ -120,6 +126,72 @@ public final class JournalChecks {
         } finally {
             context.deleteDatabase(name);
         }
+    }
+
+    private void upgradeV4(Context context) {
+        String name = "upgrade-v4-colors-test.db";
+        // Local Wednesday in Kathmandu. Monday midnight falls on Sunday evening in UTC.
+        Clock clock = Clock.fixed(Instant.parse("2025-03-26T04:15:00Z"), ZoneId.of("Asia/Kathmandu"));
+        long monday = Instant.parse("2025-03-23T18:15:00Z").toEpochMilli();
+        long now = clock.millis();
+        context.deleteDatabase(name);
+        try {
+            try (SupportSQLiteOpenHelper helper = oldJournal(context, name, 4)) {
+                SupportSQLiteDatabase db = helper.getWritableDatabase();
+                db.execSQL("UPDATE category SET name='Заказы',calendar_title='Работа',color=11 WHERE type='work'");
+                db.execSQL("UPDATE category SET archived=1,color=12 WHERE type='sleep'");
+                db.execSQL("DELETE FROM category WHERE type='break'");
+                Journal.insertCategory(db, "custom", "  УЧЕБА  ", Category.OTHER, 13);
+                db.execSQL("INSERT INTO subcategory(id,type,name,archived) VALUES (98,'custom','Предмет',0)");
+                oldPublished(db, 1, "custom", monday, monday + 10);
+                db.execSQL("UPDATE event SET subcategory_id=98,subcategory_name='Предмет' WHERE id=1");
+                oldPublished(db, 2, "office", monday - 1, monday + 10);
+                db.execSQL("UPDATE event SET calendar_color_pending=42,calendar_pending=1 WHERE id=2");
+                oldPublished(db, 3, "office", now, now);
+                oldPublished(db, 4, "office", now + 1, now + 2);
+                oldPublished(db, 5, "work", monday, now);
+                oldPublished(db, 6, "sleep", monday, now);
+                db.execSQL("INSERT INTO event(id,type,start_ts,end_ts,calendar_pending,calendar_target,calendar_account) "
+                        + "VALUES (7,'office',?,?,1,9,'fixture'),(8,'office',?,?,0,NULL,NULL),"
+                        + "(9,'office',?,?,1,NULL,NULL),(10,'office',?,?,0,9,'fixture')",
+                        new Object[]{monday,now,monday,now,monday,now,monday,now});
+            }
+            Journal journal = Journal.open(context, name, clock);
+            try {
+                JournalDao dao = journal.dao();
+                check(dao.category("custom").color == 0xff039be5 && dao.category("office").color == 0xffd50000
+                        && dao.category("work").color == 11, "apply known names to existing types and keep unknown colors");
+                check(dao.category("sleep").archived && dao.category("sleep").color == 12 && dao.category("break") == null,
+                        "palette upgrade leaves archived and missing categories alone");
+                Entry subject = dao.entry(1);
+                check(subject.calendarColorPending == 0xff039be5 && subject.calendarEventId == 101
+                        && subject.startTs == monday && subject.endTs == monday + 10 && subject.subcategoryId == 98
+                        && subject.subcategoryName.equals(dao.subcategory(98).name), "Monday boundary keeps identity, subject and times");
+                check(dao.entry(2).calendarColorPending == null && dao.entry(2).calendarPending == 1
+                        && dao.entry(3).calendarColorPending == 0xffd50000 && dao.entry(4).calendarColorPending == null,
+                        "skip Sunday overlap and future starts, keeping existing full exports");
+                check(dao.entry(5).calendarColorPending == 11 && dao.entry(6).calendarColorPending == null,
+                        "repair the provider color of custom active categories only");
+                check(dao.entry(7).calendarColorPending == 0xffd50000 && dao.entry(8).calendarColorPending == null
+                        && dao.entry(9).calendarColorPending == null && dao.entry(9).calendarPending == 1
+                        && dao.entry(10).calendarColorPending == null, "queue bound first export, preserve local and unbound states");
+                dao.acknowledgeExport(dao.entry(7), 107);
+                check(dao.pendingCalendarColors().size() == 4, "in-flight color becomes available after publication");
+                dao.finishCalendarColor(1, "custom", 0xff039be5);
+            } finally { journal.close(); }
+            Journal reopened = Journal.open(context, name, clock);
+            try {
+                check(reopened.dao().entry(1).calendarColorPending == null, "reopening never reruns the automatic correction");
+            } finally { reopened.close(); }
+        } finally {
+            context.deleteDatabase(name);
+        }
+    }
+
+    private void oldPublished(SupportSQLiteDatabase db, long id, String type, long start, long end) {
+        db.execSQL("INSERT INTO event(id,type,start_ts,end_ts,calendar_event_id,calendar_target,calendar_account,exported_start,exported_end) "
+                        + "VALUES (?,?,?,?,?,9,'fixture',?,?)",
+                new Object[]{id,type,start,end,id + 100,start,end});
     }
 
     private void backgroundsAndArchive(Context context) {
@@ -318,7 +390,7 @@ public final class JournalChecks {
                 JournalDao dao = journal.dao();
                 check(dao.categories().size() == 6, "retain all legacy groups and add missing defaults");
                 check(dao.backgroundCategories().size() == 1, "seed office for legacy installations");
-                check(dao.category("work").color == 0xff216b58, "retain legacy group color");
+                check(dao.category("work").color == 0xffd50000, "apply the current palette to known legacy groups");
                 check(dao.category("sleep") != null && dao.category("move") != null, "stable default IDs");
                 check(dao.active() == null && dao.recent(10).size() == 4, "keep all intervals and start idle");
                 Entry work = dao.entry(historyId);
@@ -360,6 +432,10 @@ public final class JournalChecks {
         try {
             JournalDao dao = journal.dao();
             check(dao.categories().size() == 5 && dao.active() == null, "seed categories including Study on clean install");
+            check(dao.category("sleep").color == 0xff7986cb && dao.category("break").color == 0xfff6bf26
+                    && dao.category("move").color == 0xff616161 && dao.category("work").color == 0xffd50000
+                    && dao.category("study").color == 0xff039be5 && dao.category("office").color == 0xffd50000,
+                    "fresh foreground and background categories use the agreed palette");
             Category study = new Category();
             study.type = "seminar";
             study.name = "Семинар";

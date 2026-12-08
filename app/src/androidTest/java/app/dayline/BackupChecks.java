@@ -28,6 +28,9 @@ public final class BackupChecks {
         try {
             long now = System.currentTimeMillis();
             JournalDao from = source.dao();
+            Category chosen = from.category("sleep");
+            chosen.color = 0xff134679;
+            from.saveCategory(chosen);
             Category custom = new Category();
             custom.type = "seminar";
             custom.name = "Семинар";
@@ -55,7 +58,8 @@ public final class BackupChecks {
             long office = from.activeBackgrounds().get(0).id;
             Category closed = new Category();
             closed.type = "former";
-            closed.name = "Прошлый фон";
+            closed.name = "Перерыв";
+            closed.color = 0xffad9456;
             closed.background = true;
             from.saveCategory(closed);
             from.archiveCategory(closed.type, now - 10_000);
@@ -109,6 +113,15 @@ public final class BackupChecks {
             check(into.metricCount(JournalMetric.SNOOZE, now - 60_000, now) == 1, "raw metric restored");
             check(into.pendingCalendar().isEmpty() && into.entry(work).calendarEventId == null,
                     "restored entries remain local");
+            check(new JSONObject(json).getInt("version") == 5 && into.category("sleep").color == 0xff134679
+                    && into.category("former").color == 0xffad9456,
+                    "v5 round trip retains manual choices for known names");
+            JSONObject v4 = new JSONObject(json).put("version", 4);
+            JournalBackup.restore(target, JournalBackup.read(context, bytes(v4.toString()), now));
+            check(into.category("sleep").color == 0xff7986cb && into.category("former").archived
+                    && into.category("former").color == 0xffad9456 && into.category(custom.type).color == 0xff225588
+                    && into.entry(sleep).endTs == now && into.pendingCalendar().isEmpty() && into.pendingCalendarColors().isEmpty(),
+                    "v4 updates active known colors without touching archived colors or exporting old events");
             JSONObject v3 = new JSONObject(json);
             v3.put("version", 3);
             JSONArray oldCategories = v3.getJSONArray("categories");
@@ -119,7 +132,9 @@ public final class BackupChecks {
             JournalBackup.restore(target, JournalBackup.read(context, bytes(v3.toString()), now));
             check(!into.category("office").background && into.category("office-2").background
                     && into.backgroundCategories().size() == 1 && into.entry(office).type.equals("office")
-                    && !into.category(custom.type).archived, "v3 import preserves foreground IDs and seeds a separate office");
+                    && !into.category(custom.type).archived && into.category("sleep").color == 0xff7986cb
+                    && into.category("office-2").color == 0xffd50000 && into.pendingCalendarColors().isEmpty(),
+                    "v3 import preserves IDs and normalizes colors including the seeded office");
             JSONObject v2 = new JSONObject(v3.toString());
             v2.put("version", 2);
             v2.remove("subcategories");
@@ -128,7 +143,9 @@ public final class BackupChecks {
             JournalBackup.restore(target, JournalBackup.read(context, bytes(v2.toString()), now));
             check(into.subcategories("study").size() == 5 && into.category(custom.type).remindBreak
                     && into.backgroundCategories().size() == 1 && into.category("office-2").background
-                    && !into.category("move").remindBreak, "older journal backups receive subjects and focus defaults");
+                    && !into.category("move").remindBreak && into.category("sleep").color == 0xff7986cb
+                    && into.category("study").color == 0xff039be5 && into.pendingCalendar().isEmpty(),
+                    "v2 backups receive subjects, focus defaults and the current palette without export");
             check(into.topics().size() == 1 && into.topics().get(0).id == topicId,
                     "target private queue survives replacement");
             try (Cursor reminders = target.getOpenHelper().getReadableDatabase().query("SELECT * FROM break_reminder")) {

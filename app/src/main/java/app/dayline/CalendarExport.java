@@ -4,7 +4,6 @@ import android.Manifest;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
-import android.graphics.Color;
 import android.net.Uri;
 import android.provider.CalendarContract.Calendars;
 import android.provider.CalendarContract.Colors;
@@ -37,11 +36,11 @@ final class CalendarExport {
         return values;
     }
 
-    static synchronized void drain(Context c) throws Exception {
+    static synchronized boolean drain(Context c) throws Exception {
         JournalDao dao = Journal.get(c).dao();
         List<Entry> pending = dao.pendingCalendar();
         boolean normalWork = !pending.isEmpty() || !dao.removals().isEmpty();
-        if (!normalWork && dao.pendingCalendarColors().isEmpty()) return;
+        if (!normalWork && dao.pendingCalendarColors().isEmpty()) return true;
         if (!permitted(c)) throw new SyncWork.NeedsSetup("Разрешите доступ к календарю в настройках Dayline.");
         SharedPreferences prefs = SyncWork.prefs(c);
         long id = prefs.getLong("calendarId", -1);
@@ -53,10 +52,11 @@ final class CalendarExport {
             install = UUID.randomUUID().toString();
             if (!prefs.edit().putString("sourceId", install).commit()) throw new IOException("Ключ календаря не сохранён");
         }
-        boolean otherCalendar = normalWork && target != null && drainEntries(c, dao, pending, target, install);
-
-        // Color work already owns a destination. It can complete after the user switches calendars.
         Map<String, Map<String, Integer>> palettes = new HashMap<>();
+        boolean otherCalendar = normalWork && target != null && drainEntries(c, dao, pending, target, install, palettes);
+
+        boolean waitingForPalette = false;
+        // Color work already owns a destination. It can complete after the user switches calendars.
         for (Entry row : dao.pendingCalendarColors()) {
             Target bound = null;
             for (Target candidate : writable) {
@@ -69,20 +69,21 @@ final class CalendarExport {
                 otherCalendar = true;
                 continue;
             }
-            Map<String, Integer> colors = palettes.get(bound.account);
-            if (colors == null) {
-                colors = palette(c, bound);
-                palettes.put(bound.account, colors);
+            String key = colorKey(c, bound, palettes, row.calendarColorPending);
+            if (key == null) {
+                waitingForPalette = true;
+                continue;
             }
-            recolor(c.getContentResolver(), row, "dayline://event/" + install + "/" + row.id, colors);
+            recolor(c.getContentResolver(), row, "dayline://event/" + install + "/" + row.id, key);
             dao.finishCalendarColor(row.id, row.type, row.calendarColorPending);
         }
         if (normalWork && target == null) throw new SyncWork.NeedsSetup("Выберите доступный календарь Google в настройках.");
         if (otherCalendar) throw new SyncWork.NeedsSetup("Есть правки для прежнего календаря. Проверьте доступ к нему в настройках.");
+        return !waitingForPalette;
     }
 
-    private static boolean drainEntries(Context c, JournalDao dao, List<Entry> pending, Target target, String install) throws Exception {
-        Map<String,Integer> palette = palette(c, target);
+    private static boolean drainEntries(Context c, JournalDao dao, List<Entry> pending, Target target, String install,
+                                        Map<String, Map<String, Integer>> palettes) throws Exception {
         boolean otherCalendar = false;
         for (Entry row : pending) {
             if (row.calendarTarget != null && (row.calendarTarget != target.id || !target.account.equals(row.calendarAccount))) {
@@ -92,8 +93,11 @@ final class CalendarExport {
             if (row.calendarTarget == null && dao.bindCalendar(row.id, target.id, target.account) == 0) continue;
             Category cat = dao.category(row.type);
             String marker = "dayline://event/" + install + "/" + row.id;
-            long remote = write(c.getContentResolver(), target, palette, cat, row, marker);
-            dao.acknowledgeExport(row, remote);
+            Integer requested = row.calendarColorPending;
+            if (requested == null && row.calendarEventId == null) requested = cat.color;
+            String key = requested == null ? null : colorKey(c, target, palettes, requested);
+            long remote = write(c.getContentResolver(), target, key, cat, row, marker);
+            dao.acknowledgeExport(row, remote, requested, requested != null && key == null);
         }
         for (CalendarRemoval row : dao.removals()) {
             if (row.target != target.id || !row.account.equals(target.account)) {
@@ -114,13 +118,19 @@ final class CalendarExport {
         return otherCalendar;
     }
 
-    static Map<String,Integer> palette(Context c, Target target) throws IOException {
+    private static String colorKey(Context c, Target target, Map<String, Map<String, Integer>> palettes, int requested) {
+        Map<String, Integer> colors = palettes.computeIfAbsent(target.account, account -> palette(c, target));
+        return CalendarPalette.providerKey(requested, colors);
+    }
+
+    static Map<String,Integer> palette(Context c, Target target) {
         Map<String,Integer> entries = new LinkedHashMap<>();
         try (Cursor colors = c.getContentResolver().query(Colors.CONTENT_URI, new String[]{Colors.COLOR_KEY, Colors.COLOR},
                 Colors.ACCOUNT_TYPE + "=? AND " + Colors.ACCOUNT_NAME + "=? AND " + Colors.COLOR_TYPE + "=?",
                 new String[]{"com.google", target.account, String.valueOf(Colors.TYPE_EVENT)}, Colors.COLOR_KEY)) {
-            if (colors == null) throw new IOException("Палитра календаря недоступна");
-            while (colors.moveToNext()) entries.put(colors.getString(0), colors.getInt(1));
+            if (colors != null) while (colors.moveToNext()) {
+                if (!colors.isNull(1)) entries.put(colors.getString(0), colors.getInt(1));
+            }
         }
         return entries;
     }
@@ -136,19 +146,22 @@ final class CalendarExport {
         if (existing == null && remote != null) {
             // The server may drop customAppUri after a round-trip. Keep using the saved provider id.
             try (Cursor row = resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, remote),
-                    new String[]{Events.DELETED, Events.CALENDAR_ID, Events.DTSTART, Events.DTEND, Events.CUSTOM_APP_URI}, null, null, null)) {
+                    new String[]{Events.DELETED, Events.CALENDAR_ID, Events.DTSTART, Events.DTEND,
+                            Events.CUSTOM_APP_URI, Events.CUSTOM_APP_PACKAGE}, null, null, null)) {
                 if (row == null) throw new IOException("Календарь недоступен");
-                if (row.moveToFirst() && row.getInt(0) == 0 && row.getLong(1) == target.id
-                        && row.isNull(4) && start != null && end != null && row.getLong(2) == start && row.getLong(3) == end) existing = remote;
+                if (row.moveToFirst() && row.getInt(0) == 0 && row.getLong(1) == target.id && row.isNull(4)) {
+                    boolean knownTimes = start != null && end != null && row.getLong(2) == start && row.getLong(3) == end;
+                    if ("app.dayline".equals(row.getString(5)) || (row.isNull(5) && knownTimes)) existing = remote;
+                }
             }
         }
         return existing;
     }
 
-    private static void recolor(ContentResolver resolver, Entry row, String marker, Map<String, Integer> palette)
+    private static void recolor(ContentResolver resolver, Entry row, String marker, String key)
             throws IOException {
         ContentValues values = new ContentValues();
-        putColor(values, palette, row.calendarColorPending);
+        values.put(Events.EVENT_COLOR_KEY, key);
         // Match identity in the UPDATE itself so deletion, replacement or a move cannot redirect it.
         // Some sync adapters strip the marker. Accept our package or the last acknowledged times
         // when both custom fields are gone, always within the saved calendar and provider row.
@@ -165,21 +178,8 @@ final class CalendarExport {
         }
     }
 
-    private static void putColor(ContentValues values, Map<String,Integer> palette, int requested) {
-        String closest = null;
-        int min = Integer.MAX_VALUE;
-        for (Map.Entry<String,Integer> color : palette.entrySet()) {
-            int a = requested, b = color.getValue();
-            int r = Color.red(a) - Color.red(b), g = Color.green(a) - Color.green(b), blue = Color.blue(a) - Color.blue(b);
-            int d = r*r + g*g + blue*blue;
-            if (d < min) { min = d; closest = color.getKey(); }
-        }
-        if (closest != null) values.put(Events.EVENT_COLOR_KEY, closest);
-        else values.put(Events.EVENT_COLOR, requested);
-    }
-
-    static long write(ContentResolver resolver, Target target, Map<String,Integer> palette,
-                      Category category, Entry event, String marker) throws IOException {
+    private static long write(ContentResolver resolver, Target target, String key,
+                              Category category, Entry event, String marker) throws IOException {
         Long existing = find(resolver, target, marker, event.calendarEventId, event.exportedStart, event.exportedEnd);
         ContentValues values = new ContentValues();
         String title = category.calendarTitle == null ? category.name : category.calendarTitle;
@@ -190,7 +190,7 @@ final class CalendarExport {
         values.put(Events.EVENT_TIMEZONE, TimeZone.getDefault().getID());
         values.put(Events.CUSTOM_APP_PACKAGE, "app.dayline");
         values.put(Events.CUSTOM_APP_URI, marker);
-        putColor(values, palette, category.color);
+        if (key != null) values.put(Events.EVENT_COLOR_KEY, key);
         if (existing != null) {
             Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, existing);
             if (resolver.update(uri, values, null, null) != 1) throw new IOException("Событие изменилось");

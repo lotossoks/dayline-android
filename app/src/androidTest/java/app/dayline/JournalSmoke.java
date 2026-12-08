@@ -233,6 +233,8 @@ final class JournalSmoke {
         tap("В офисе");
         tap("Создать отметку…");
         enter("Название отметки", name);
+        tapReachable("Палитра");
+        tap("Лаванда");
         tapReachable("Сохранить");
         await(() -> find(name) != null && find("Фоновая отметка") != null, "new mark selected in the original editor");
         tapReachable("Сохранить");
@@ -248,16 +250,16 @@ final class JournalSmoke {
         tap("Фоновые отметки");
         tap(name);
         tapReachable("Палитра");
-        tap("Фиолетовый");
+        tap("Виноград");
         tapReachable("Сохранить");
-        await(() -> dao.category(saved.type).color == 0xff8757a5, "palette saves the selected color");
+        await(() -> dao.category(saved.type).color == 0xff8e24aa, "palette saves the selected color");
         if (calendar) {
             var uri = android.content.ContentUris.withAppendedId(android.provider.CalendarContract.Events.CONTENT_URI,
                     dao.entry(saved.id).calendarEventId);
             await(() -> {
                 try (var row = context.getContentResolver().query(uri,
-                        new String[]{android.provider.CalendarContract.Events.EVENT_COLOR}, null, null, null)) {
-                    return row != null && row.moveToFirst() && row.getInt(0) == 0xff8757a5;
+                        new String[]{android.provider.CalendarContract.Events.EVENT_COLOR_KEY}, null, null, null)) {
+                    return row != null && row.moveToFirst() && "3".equals(row.getString(0));
                 }
             }, "saving the palette in Settings recolors the existing Calendar event");
         }

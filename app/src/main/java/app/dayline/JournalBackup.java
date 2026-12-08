@@ -25,7 +25,7 @@ import org.json.JSONObject;
 
 public final class JournalBackup {
     private static final String FORMAT = "dayline";
-    private static final int VERSION = 4;
+    private static final int VERSION = 5;
     private static final List<String> ROLES = Arrays.asList(Category.WORK, Category.STUDY, Category.SLEEP,
             Category.BREAK, Category.OTHER);
 
@@ -370,6 +370,7 @@ public final class JournalBackup {
             dao.restoreSubcategories(snapshot.subjects);
             if (snapshot.version == 2) JournalUpgrade.seedStudy(db);
             if (snapshot.version < 4) JournalUpgradeV4.seedOffice(db);
+            if (snapshot.version < 5) JournalUpgradeV5.applyCategoryColors(db);
             dao.restoreEvents(snapshot.events);
             dao.restoreMetrics(snapshot.metrics);
             dao.restoreDrafts(snapshot.drafts);

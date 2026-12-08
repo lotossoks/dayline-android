@@ -8,24 +8,58 @@ import android.provider.CalendarContract;
 import android.provider.CalendarContract.*;
 import java.util.*;
 
-/** Writes only to a disposable LOCAL calendar in the emulator's real Calendar Provider. */
+/** Exercises the system provider with disposable, offline com.google account rows. */
 final class CalendarChecks {
+    // Google Calendar API event color IDs, with display RGBs that differ from the picker.
+    private static final int[] EVENT_COLORS = {0xffa4bdfc, 0xff7ae7bf, 0xffdbadff, 0xffff887c,
+            0xfffbd75b, 0xffffb878, 0xff46d6db, 0xffe1e1e1, 0xff5484ed, 0xff51b749, 0xffdc2127};
+
+    private static final class Fixture implements AutoCloseable {
+        final Context context;
+        final ContentResolver resolver;
+        final String account = "dayline-offline-fixture-" + UUID.randomUUID();
+        final Uri calendars;
+        final long id;
+
+        Fixture(Context context) {
+            this.context = context;
+            resolver = context.getContentResolver();
+            calendars = Calendars.CONTENT_URI.buildUpon().appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+                    .appendQueryParameter(Calendars.ACCOUNT_NAME, account).appendQueryParameter(Calendars.ACCOUNT_TYPE, "com.google").build();
+            ContentValues values = new ContentValues();
+            values.put(Calendars.ACCOUNT_NAME, account); values.put(Calendars.ACCOUNT_TYPE, "com.google");
+            values.put(Calendars.NAME, account); values.put(Calendars.CALENDAR_DISPLAY_NAME, "Dayline synthetic account");
+            values.put(Calendars.OWNER_ACCOUNT, account); values.put(Calendars.VISIBLE, 1);
+            values.put(Calendars.CALENDAR_ACCESS_LEVEL, Calendars.CAL_ACCESS_OWNER); values.put(Calendars.SYNC_EVENTS, 1);
+            id = ContentUris.parseId(resolver.insert(calendars, values));
+        }
+
+        void select() {
+            SyncWork.prefs(context).edit().putLong("calendarId", id).putString("calendarAccount", account).commit();
+        }
+
+        void loadPalette() {
+            Uri colors = fixtureColors(account);
+            for (int i = 0; i < EVENT_COLORS.length; i++) {
+                addPaletteColor(resolver, colors, String.valueOf(i + 1), EVENT_COLORS[i]);
+            }
+        }
+
+        @Override public void close() {
+            resolver.delete(ContentUris.withAppendedId(calendars, id), null, null);
+            resolver.delete(fixtureColors(account), Colors.COLOR_TYPE + "=?", new String[]{String.valueOf(Colors.TYPE_EVENT)});
+        }
+    }
+
     static void withTestGoogleCalendar(Instrumentation test, Runnable scenario) {
         Context c = test.getTargetContext();
         ContentResolver resolver = c.getContentResolver();
-        String account = "dayline-offline-fixture-" + UUID.randomUUID();
-        Uri calendars = Calendars.CONTENT_URI.buildUpon().appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
-                .appendQueryParameter(Calendars.ACCOUNT_NAME, account).appendQueryParameter(Calendars.ACCOUNT_TYPE, "com.google").build();
-        ContentValues values = new ContentValues();
-        values.put(Calendars.ACCOUNT_NAME, account); values.put(Calendars.ACCOUNT_TYPE, "com.google");
-        values.put(Calendars.NAME, account); values.put(Calendars.CALENDAR_DISPLAY_NAME, "Dayline synthetic account");
-        values.put(Calendars.OWNER_ACCOUNT, account); values.put(Calendars.VISIBLE, 1);
-        values.put(Calendars.CALENDAR_ACCESS_LEVEL, Calendars.CAL_ACCESS_OWNER); values.put(Calendars.SYNC_EVENTS, 1);
         if (SyncWork.prefs(c).contains("calendarId")) throw new AssertionError("Use a disposable, unconfigured emulator");
-        long id = ContentUris.parseId(resolver.insert(calendars, values));
-        try {
+        try (Fixture fixture = new Fixture(c)) {
+            long id = fixture.id;
             if (CalendarExport.targets(c).stream().noneMatch(t -> t.id == id)) throw new AssertionError("test calendar not writable");
-            SyncWork.prefs(c).edit().putLong("calendarId", id).putString("calendarAccount", account).commit();
+            fixture.loadPalette();
+            fixture.select();
             long first = Journal.get(c).dao().latestEventId();
             scenario.run();
             long end = android.os.SystemClock.elapsedRealtime() + 10000;
@@ -44,41 +78,12 @@ final class CalendarChecks {
             }
         } finally {
             SyncWork.prefs(c).edit().remove("calendarId").remove("calendarAccount").commit();
-            resolver.delete(ContentUris.withAppendedId(calendars, id), null, null);
-            resolver.delete(fixtureColors(account), Colors.COLOR_TYPE + "=?", new String[]{String.valueOf(Colors.TYPE_EVENT)});
         }
     }
 
     static void run(Instrumentation test) throws Exception {
         Context c = test.getTargetContext();
         ContentResolver r = c.getContentResolver();
-        String account = "dayline-test-" + UUID.randomUUID();
-        Uri calendars = Calendars.CONTENT_URI.buildUpon().appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
-                .appendQueryParameter(Calendars.ACCOUNT_NAME, account).appendQueryParameter(Calendars.ACCOUNT_TYPE, "LOCAL").build();
-        ContentValues values = new ContentValues();
-        values.put(Calendars.ACCOUNT_NAME, account); values.put(Calendars.ACCOUNT_TYPE, "LOCAL");
-        values.put(Calendars.NAME, account); values.put(Calendars.CALENDAR_DISPLAY_NAME, "Dayline test");
-        values.put(Calendars.OWNER_ACCOUNT, account); values.put(Calendars.VISIBLE, 1);
-        values.put(Calendars.CALENDAR_ACCESS_LEVEL, Calendars.CAL_ACCESS_OWNER); values.put(Calendars.SYNC_EVENTS, 1);
-        long id = ContentUris.parseId(r.insert(calendars, values));
-        try {
-            Category cat = new Category();
-            cat.type = "work"; cat.calendarTitle = "Рабочее время"; cat.color = 0xff216b58;
-            Entry event = new Entry();
-            event.startTs = System.currentTimeMillis() - 5000; event.endTs = event.startTs + 5000;
-            event.comment = "Комментарий"; String source = "dayline://event/" + account + "/1";
-            var target = new CalendarExport.Target(id, "Dayline test", account);
-            long first = CalendarExport.write(r, target, Collections.emptyMap(), cat, event, source);
-            event.comment = "Исправление";
-            long retry = CalendarExport.write(r, target, Collections.emptyMap(), cat, event, source);
-            if (first != retry) throw new AssertionError("Duplicate Calendar Provider row");
-            try (Cursor row = r.query(Events.CONTENT_URI, new String[]{Events.TITLE, Events.DTSTART, Events.DTEND, Events.DESCRIPTION, Events.EVENT_COLOR},
-                    Events.CALENDAR_ID + "=?", new String[]{String.valueOf(id)}, null)) {
-                if (row == null || row.getCount() != 1 || !row.moveToFirst() || !cat.calendarTitle.equals(row.getString(0))
-                        || row.getLong(1) != event.startTs || row.getLong(2) != event.endTs
-                        || !event.comment.equals(row.getString(3)) || row.getInt(4) != cat.color) throw new AssertionError("Provider values");
-            }
-        } finally { r.delete(ContentUris.withAppendedId(calendars, id), null, null); }
         withTestGoogleCalendar(test, () -> {
             try {
                 JournalDao dao = Journal.get(c).dao();
@@ -88,13 +93,23 @@ final class CalendarChecks {
                 CalendarExport.drain(c);
                 long remote = dao.entry(item).calendarEventId;
                 Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, remote);
-                // Simulate a provider that stripped the marker during cloud sync.
+                // Simulate process death after the provider insert and before Room's acknowledgement.
+                Journal.get(c).getOpenHelper().getWritableDatabase().execSQL(
+                        "UPDATE event SET calendar_event_id=NULL, exported_start=NULL, exported_end=NULL, calendar_pending=1 WHERE id=?",
+                        new Object[]{item});
+                CalendarExport.drain(c);
+                if (dao.entry(item).calendarEventId != remote) throw new AssertionError("Duplicated an unacknowledged provider row");
+                // Cloud sync stripped the marker and a calendar user moved and recolored the event.
                 ContentValues strip = new ContentValues();
                 strip.putNull(Events.CUSTOM_APP_URI);
+                strip.put(Events.DTSTART, now - 9000);
+                strip.put(Events.DTEND, now - 3000);
+                strip.put(Events.EVENT_COLOR_KEY, "8");
                 r.update(uri, strip, null, null);
                 dao.saveClosed(item, "study", subject.id, now - 5000, now + 1000, "Правка");
                 CalendarExport.drain(c);
                 if (dao.entry(item).calendarEventId != remote) throw new AssertionError("Replaced provider row on edit");
+                assertGoogleColor(r, uri, 8);
                 try (Cursor row = r.query(uri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART}, null,null,null)) {
                     if (!row.moveToFirst() || !"Учёба · Матан".equals(row.getString(0)) || !"Правка".equals(row.getString(1))
                             || row.getLong(2) != now-5000) throw new AssertionError("Missing edited provider values");
@@ -124,6 +139,7 @@ final class CalendarChecks {
                 }
                 if (!dao.removals().isEmpty()) throw new AssertionError("Deletion still pending");
                 verifyColorChanges(c);
+                verifyDeferredColors(c);
             } catch (Exception error) { throw new AssertionError(error); }
         });
     }
@@ -196,6 +212,122 @@ final class CalendarChecks {
             prefs.edit().putLong("calendarId", calendar).commit();
             for (long id : rows) dao.deleteClosed(id);
             CalendarExport.drain(c);
+        }
+    }
+
+    private static void verifyDeferredColors(Context c) throws Exception {
+        JournalDao dao = Journal.get(c).dao();
+        ContentResolver resolver = c.getContentResolver();
+        SharedPreferences prefs = SyncWork.prefs(c);
+        long primary = prefs.getLong("calendarId", -1);
+        String primaryAccount = prefs.getString("calendarAccount", "");
+        Category grape = testCategory(dao, "Категория А", 0xff8e24aa);
+        Category tangerine = testCategory(dao, "Категория Б", 0xfff4511e);
+        long now = System.currentTimeMillis() - 60_000;
+        long lastWeek = java.time.LocalDate.now().with(java.time.DayOfWeek.MONDAY).minusDays(1)
+                .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+        List<Long> secondaryEntries = new ArrayList<>();
+        try (Fixture empty = new Fixture(c)) {
+            empty.select();
+            try {
+                long first = dao.saveClosed(0, grape.type, now - 1000, now, "Исходная запись");
+                secondaryEntries.add(first);
+                long second = dao.saveClosed(0, grape.type, now - 2000, now, "Смена категории");
+                secondaryEntries.add(second);
+                long archived = dao.saveClosed(0, grape.type, lastWeek, lastWeek + 2000, "Прошлая неделя");
+                secondaryEntries.add(archived);
+                CalendarExport.drain(c);
+                Entry published = dao.entry(first);
+                if (published.calendarEventId == null || published.calendarPending != 0
+                        || !Objects.equals(published.calendarColorPending, grape.color))
+                    throw new AssertionError("An event with no palette must publish and retain its color work");
+                Uri firstUri = ContentUris.withAppendedId(Events.CONTENT_URI, published.calendarEventId);
+                Long secondRemote = dao.entry(second).calendarEventId;
+                Uri archivedUri = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(archived).calendarEventId);
+                try (Cursor row = resolver.query(firstUri, new String[]{Events.EVENT_COLOR_KEY, Events.EVENT_COLOR}, null, null, null)) {
+                    if (row == null || !row.moveToFirst() || !row.isNull(0) || !row.isNull(1))
+                        throw new AssertionError("An empty palette must leave the provider event on the calendar default");
+                }
+                ContentValues manual = new ContentValues();
+                manual.put(Events.TITLE, "Ручной заголовок");
+                manual.put(Events.DESCRIPTION, "Ручное описание");
+                manual.put(Events.DTSTART, now - 4500);
+                manual.put(Events.DTEND, now - 2500);
+                resolver.update(firstUri, manual, null, null);
+                // This mirrors an already-published row whose old recolor was cleared by the upgrade.
+                dao.finishCalendarColor(archived, grape.type, grape.color);
+                dao.saveClosed(archived, grape.type, lastWeek, lastWeek + 3000, "Правка времени и описания");
+                dao.saveClosed(second, tangerine.type, now - 2000, now, "Другая категория");
+                CalendarExport.drain(c);
+                if (!Objects.equals(dao.entry(second).calendarColorPending, tangerine.color))
+                    throw new AssertionError("Changing category must replace the deferred parent color");
+                if (dao.entry(archived).calendarColorPending != null)
+                    throw new AssertionError("An ordinary edit must not schedule an old color with no palette");
+
+                prefs.edit().putLong("calendarId", primary).putString("calendarAccount", primaryAccount).commit();
+                long ready = dao.saveClosed(0, grape.type, lastWeek, lastWeek + 1000, "Другой календарь");
+                CalendarExport.drain(c);
+                Uri readyUri = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(ready).calendarEventId);
+                assertGoogleColor(resolver, readyUri, 3);
+                ContentValues calendarEdit = new ContentValues();
+                calendarEdit.put(Events.EVENT_COLOR_KEY, "8");
+                resolver.update(readyUri, calendarEdit, null, null);
+                dao.saveClosed(ready, grape.type, lastWeek, lastWeek + 2000, "Уточнённое описание");
+                CalendarExport.drain(c);
+                assertGoogleColor(resolver, readyUri, 8);
+                if (!Objects.equals(dao.entry(ready).calendarEventId, ContentUris.parseId(readyUri)))
+                    throw new AssertionError("An ordinary edit must retain the provider row");
+                dao.saveClosed(ready, tangerine.type, lastWeek, lastWeek + 2000, "Исправлена категория");
+                CalendarExport.drain(c);
+                assertGoogleColor(resolver, readyUri, 6);
+                if (!Objects.equals(dao.entry(first).calendarColorPending, grape.color))
+                    throw new AssertionError("An empty account palette must remain queued across drains");
+
+                empty.loadPalette();
+                CalendarExport.drain(c);
+                CalendarExport.drain(c);
+                if (!Objects.equals(dao.entry(first).calendarEventId, published.calendarEventId)
+                        || !Objects.equals(dao.entry(second).calendarEventId, secondRemote) || liveEvents(resolver, empty.id) != 3
+                        || dao.entry(first).calendarColorPending != null || dao.entry(second).calendarColorPending != null)
+                    throw new AssertionError("Delayed color must complete once on the original event IDs");
+                assertGoogleColor(resolver, firstUri, 3);
+                assertGoogleColor(resolver, ContentUris.withAppendedId(Events.CONTENT_URI, secondRemote), 6);
+                assertGoogleColor(resolver, archivedUri, null);
+                try (Cursor row = resolver.query(firstUri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART,
+                        Events.DTEND}, null, null, null)) {
+                    if (row == null || !row.moveToFirst() || !"Ручной заголовок".equals(row.getString(0))
+                            || !"Ручное описание".equals(row.getString(1)) || row.getLong(2) != now - 4500
+                            || row.getLong(3) != now - 2500)
+                        throw new AssertionError("Delayed color overwrote a manual provider edit");
+                }
+            } finally {
+                empty.select();
+                try {
+                    for (long entry : secondaryEntries) dao.deleteClosed(entry);
+                    CalendarExport.drain(c);
+                } finally {
+                    prefs.edit().putLong("calendarId", primary).putString("calendarAccount", primaryAccount).commit();
+                }
+            }
+        }
+    }
+
+    private static Category testCategory(JournalDao dao, String name, int rgb) {
+        Category category = new Category();
+        category.type = UUID.randomUUID().toString();
+        category.name = name;
+        category.calendarTitle = name;
+        category.color = rgb;
+        dao.saveCategory(category);
+        return category;
+    }
+
+    private static void assertGoogleColor(ContentResolver resolver, Uri event, Integer colorId) {
+        String key = colorId == null ? null : colorId.toString();
+        try (Cursor row = resolver.query(event, new String[]{Events.EVENT_COLOR_KEY, Events.EVENT_COLOR}, null, null, null)) {
+            if (row == null || !row.moveToFirst() || !Objects.equals(key, row.getString(0))
+                    || (colorId != null && row.getInt(1) != EVENT_COLORS[colorId - 1]))
+                throw new AssertionError("Expected Google event color " + key + " on " + event);
         }
     }
 
