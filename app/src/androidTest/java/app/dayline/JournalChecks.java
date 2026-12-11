@@ -321,13 +321,22 @@ public final class JournalChecks {
             long first = dao.active().id;
             long manual = dao.saveClosed(0, "work", now - 300, now + 400, "Наложение");
             check(dao.active().id == first && dao.entry(manual).calendarPending == 1, "overlap while tracking");
-            check(dao.switchSubject("study", micro, first, -1, now + 1000), "switch subjects");
-            check(dao.entry(first).endTs == now + 1000 && "Микра".equals(dao.active().subcategoryName), "switch at one boundary");
-            check(!dao.deleteClosed(dao.active().id), "cannot delete active timer");
-            check(dao.switchSubject("study", micro, dao.active().id, -1, now + 2000) && dao.active() == null, "stop selected subject");
+            check(!dao.switchSubject("study", micro, first, -1, now + 1000)
+                    && dao.switchSubject("study", micro, 0, -1, now + 1000), "start a second independent subject");
+            long second = dao.active().id;
+            check(dao.entry(first).endTs == null && "Микра".equals(dao.active().subcategoryName)
+                    && dao.activeForegrounds().size() == 2, "both subjects remain open");
+            check(!dao.deleteClosed(second), "cannot delete active timer");
+            check(dao.switchSubject("study", micro, second, -1, now + 2000)
+                    && !dao.switchSubject("study", micro, second, -1, now + 2001)
+                    && dao.active().id == first, "stop only the selected subject, once");
             dao.saveSubcategory("study", math, "Математика");
             check("Матан".equals(dao.entry(first).subcategoryName), "preserve original subject label");
             dao.archiveSubcategory(math);
+            check(!dao.switchSubject("study", math, 0, -1, now + 2100)
+                    && dao.switchTo("study", first, now + 2100) && dao.active() == null
+                    && !dao.switchSubject("study", math, 0, -1, now + 2200),
+                    "an archived subject can still be stopped by its entry ID");
             dao.saveClosed(first,"study",math,now-1,now+1500,"архив");
             check("Матан".equals(dao.entry(first).subcategoryName) && dao.subcategories("study").size()==4, "editable archived history");
             Entry exported = dao.entry(manual);
@@ -341,9 +350,19 @@ public final class JournalChecks {
             dao.deleteClosed(transientEntry);
             check(!dao.switchSubject("study", micro, 0, priorFrame, now + 2700), "idle picker cannot replay after newer deleted interval");
             check(dao.removals().get(0).remote == 17, "queue deletion after local remove");
+            long walk = dao.saveSubcategory("move", 0, "Пешком");
+            check(dao.switchSubject("move", walk, 0, -1, now + 2800), "start the last available subject");
+            long archivedRun = dao.activeSubject("move", walk).id;
+            dao.archiveSubcategory(walk);
+            check(dao.switchTo("move", 0, now + 2850), "the plain timer can run alongside an archived subject");
+            long plain = dao.activeSubject("move", null).id;
+            check(!dao.switchSubject("move", walk, plain, -1, now + 2900)
+                    && dao.switchTo("move", archivedRun, now + 2900)
+                    && dao.entry(archivedRun).endTs == now + 2900 && dao.entry(plain).endTs == null
+                    && dao.switchTo("move", plain, now + 2950), "stop the archived subject and keep the plain timer");
             dao.switchTo("work",0,now+3000);
             long work = dao.active().id;
-            dao.switchTo("sleep",work,now+4000);
+            dao.switchTo("work",work,now+4000);
             // A draft created by an earlier release must survive editing and backup.
             journal.getOpenHelper().getWritableDatabase().execSQL(
                     "UPDATE event SET phase_one=1 WHERE id=?", new Object[]{work});
@@ -446,20 +465,28 @@ public final class JournalChecks {
 
             check(dao.switchTo("work", 0, MORNING), "start work");
             long work = dao.active().id;
-            check(!dao.switchTo("break", 0, MORNING), "ignore a stale idle widget action");
+            check(!dao.switchTo("work", 0, MORNING), "ignore a duplicate start");
             check(!dao.switchTo("missing", work, MORNING), "unknown category preserves active timer");
-            check(dao.switchTo("seminar", work, MORNING), "switch at the same millisecond");
-            long seminar = dao.active().id;
-            check(seminar > work && dao.entry(work).endTs == MORNING && dao.active().startTs == MORNING,
-                    "close and start atomically on one boundary");
-            check(!dao.switchTo("break", work, MORNING), "repeated action cannot affect the neighboring timer");
-            check(dao.switchTo("break", seminar, MORNING + 120_000), "start break");
-            long breakId = dao.active().id;
+            check(dao.switchTo("seminar", 0, MORNING), "start a second timer at the same millisecond");
+            long seminar = dao.activeOfType("seminar").id;
+            check(seminar > work && dao.entry(work).endTs == null && dao.entry(seminar).startTs == MORNING
+                    && dao.pendingCalendar().isEmpty(), "parallel start leaves both intervals open and local");
+            check(!dao.switchTo("seminar", work, MORNING), "another category cannot stop this timer");
+            check(dao.switchTo("break", 0, MORNING + 120_000), "start break");
+            long breakId = dao.activeOfType("break").id;
             check(dao.lastBreakStart() == MORNING + 120_000,
                     "record the start of the phase-zero interval");
             check(dao.runningSinceBreak(MORNING + 125_000) == 5000, "compute elapsed time from raw break");
-            check(dao.switchTo("move", breakId, MORNING + 130_000), "switch to movement");
-            check(dao.switchTo("sleep", -1, MORNING + 140_000), "switch to sleep through an intervening activity");
+            check(dao.switchTo("move", 0, MORNING + 130_000), "start movement");
+            long move = dao.activeOfType("move").id;
+            check(dao.switchTo("sleep", 0, MORNING + 140_000), "start sleep");
+            long sleep = dao.activeOfType("sleep").id;
+            check(dao.activeForegrounds().size() == 5 && dao.switchTo("work", work, MORNING + 140_000)
+                    && dao.activeForegrounds().size() == 4 && dao.active().id == sleep
+                    && !dao.switchTo("work", work, MORNING + 140_001), "stop the oldest of five without disturbing the rest");
+            check(dao.switchTo("seminar", seminar, MORNING + 140_000)
+                    && dao.switchTo("break", breakId, MORNING + 140_000)
+                    && dao.switchTo("move", move, MORNING + 140_000), "stop individual intervals");
             check(!dao.entry(work).phaseOne && !dao.entry(seminar).phaseOne
                     && dao.pendingDraft() == null, "sleep does not mark work or create a draft");
             check(dao.metricCount(JournalMetric.PHASE_ONE, MORNING, Long.MAX_VALUE) == 0,
@@ -477,41 +504,44 @@ public final class JournalChecks {
             check(dao.entry(work).calendarPending == 1, "an older calendar write cannot clear a newer comment");
             dao.calendarDone(work, 42L, "Вторая редакция");
             check(dao.entry(work).calendarPending == 0, "the current calendar write clears pending status");
-            check(dao.metricCount(JournalMetric.GAPLESS_SWITCH, MORNING, MORNING + 140_001) == 4,
-                    "count gapless transitions from raw rows");
-
-            check(dao.switchTo("sleep", -1, MORNING + 140_000) && dao.active() == null,
-                    "same type stops even at the same millisecond");
+            check(dao.metricCount(JournalMetric.GAPLESS_SWITCH, MORNING, MORNING + 140_001) == 0,
+                    "independent starts do not create gapless switch metrics");
+            check(dao.switchTo("sleep", sleep, MORNING + 140_000) && dao.active() == null,
+                    "stop at the same millisecond");
             check(!dao.switchTo("work", 0, 0, MORNING + 140_000), "reject an older idle widget frame");
             check(dao.switchTo("sleep", 0, dao.foregroundRevision(), MORNING + 140_000), "restart immediately");
-            check(dao.switchTo("work", -1, MORNING + 141_000), "start work after the previous sleep");
-            check(dao.switchTo("sleep", -1, MORNING + 146_000) && dao.openDrafts().isEmpty(),
-                    "repeated sleep leaves the journal free of new drafts");
-
-            long sleep = dao.active().id;
-            competingSwitches(dao, sleep);
+            check(!dao.switchTo("sleep", sleep, MORNING + 146_000) && dao.openDrafts().isEmpty(),
+                    "a replay cannot stop a later interval or create a draft");
+            competingSwitches(dao);
         } finally {
             journal.close();
             context.deleteDatabase(name);
         }
     }
 
-    private void competingSwitches(JournalDao dao, long expectedId) throws Exception {
+    private void competingSwitches(JournalDao dao) throws Exception {
+        long time = MORNING + 200_000;
+        long math = dao.subcategories("study").get(2).id;
+        long micro = dao.subcategories("study").get(1).id;
+        check(race(() -> dao.switchSubject("study", math, 0, -1, time),
+                () -> dao.switchSubject("study", micro, 0, -1, time)) == 2,
+                "concurrent starts of different subjects both succeed");
+        check(race(() -> dao.switchTo("work", 0, time), () -> dao.switchTo("work", 0, time)) == 1
+                && dao.activeForegrounds().size() == 4, "concurrent starts create only one interval for a category");
+        long selected = dao.activeSubject("study", math).id;
+        check(race(() -> dao.switchTo("study", selected, time), () -> dao.switchSubject("study", math, selected, -1, time)) == 1
+                && dao.activeForegrounds().size() == 3 && dao.activeSubject("study", micro) != null,
+                "concurrent stop commands close only the selected subject once");
+    }
+
+    private int race(java.util.concurrent.Callable<Boolean> left, java.util.concurrent.Callable<Boolean> right) throws Exception {
         ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
         try {
-            CountDownLatch start = new CountDownLatch(1);
-            Future<Boolean> work = workers.submit(() -> {
-                start.await();
-                return dao.switchTo("work", expectedId, MORNING + 200_000);
-            });
-            Future<Boolean> move = workers.submit(() -> {
-                start.await();
-                return dao.switchTo("move", expectedId, MORNING + 200_000);
-            });
+            Future<Boolean> first = workers.submit(() -> { start.await(); return left.call(); });
+            Future<Boolean> second = workers.submit(() -> { start.await(); return right.call(); });
             start.countDown();
-            check(work.get() != move.get(), "only one concurrent switch accepts the expected ID");
-            check(dao.recent(30).stream().filter(entry -> entry.endTs == null).count() == 1,
-                    "concurrent callers leave one open timer");
+            return (first.get() ? 1 : 0) + (second.get() ? 1 : 0);
         } finally {
             workers.shutdownNow();
         }

@@ -42,7 +42,8 @@ public final class BackupChecks {
             long work = from.active().id;
             from.comment(work, "Первая строка\nВторая строка");
             from.log(JournalMetric.SNOOZE, now - 45_000, work);
-            from.switchTo("sleep", work, now - 30_000);
+            from.switchTo(custom.type, work, now - 30_000);
+            from.switchTo("sleep", 0, now - 30_000);
             source.getOpenHelper().getWritableDatabase().execSQL(
                     "UPDATE event SET phase_one=1 WHERE id=?", new Object[]{work});
             source.getOpenHelper().getWritableDatabase().execSQL(
@@ -53,6 +54,8 @@ public final class BackupChecks {
             excluded.text = "Приватная тема из исходной базы";
             from.insertTopic(excluded);
             long sleep = from.active().id;
+            from.switchTo("move", 0, now - 25_000);
+            long move = from.activeOfType("move").id;
             from.archiveCategory(custom.type, now - 20_000);
             from.toggleBackground("office", 0, now - 15_000);
             long office = from.activeBackgrounds().get(0).id;
@@ -66,7 +69,8 @@ public final class BackupChecks {
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             JournalBackup.write(source, out, now);
-            check(from.active().id == sleep, "snapshot leaves live timer active");
+            check(from.activeForegrounds().size() == 2 && from.entry(sleep).endTs == null
+                    && from.entry(move).endTs == null, "snapshot leaves both foreground timers active");
             byte[] copy = out.toByteArray();
             String json = out.toString(StandardCharsets.UTF_8.name());
             check(!json.contains(excluded.text) && !json.contains(excluded.token) && !json.contains("calendarEventId"),
@@ -75,7 +79,8 @@ public final class BackupChecks {
             JournalDao into = target.dao();
             into.switchTo("move", 0, now - 1000);
             target.getOpenHelper().getWritableDatabase().execSQL(
-                    "INSERT INTO break_reminder VALUES (1, 21, 0, 0, 0, 1, 0, 1)");
+                    "INSERT OR REPLACE INTO break_reminder(singleton,trigger_at,snooze_count,snoozed_until,skipped_at,"
+                            + "handled_entry,notified_due,request_id) VALUES (1, 21, 0, 0, 0, 1, 0, 1)");
             TopicRow keep = new TopicRow();
             keep.token = "target-token";
             keep.text = "Приватная тема устройства";
@@ -100,7 +105,8 @@ public final class BackupChecks {
             target.getOpenHelper().getWritableDatabase().execSQL("DROP TRIGGER reject_backup");
             JournalBackup.restore(target, snapshot);
 
-            check(into.active() == null && into.entry(sleep).endTs == now, "backup caps running timer at snapshot time");
+            check(into.activeForegrounds().isEmpty() && into.entry(sleep).endTs == now
+                    && into.entry(move).endTs == now, "backup caps every running timer at snapshot time");
             check(into.entry(work).phaseOne && from.entry(work).comment.equals(into.entry(work).comment),
                     "history, phase flag and comment round-trip");
             check("Учёба".equals(into.category(custom.type).calendarTitle) && into.category(custom.type).archived,

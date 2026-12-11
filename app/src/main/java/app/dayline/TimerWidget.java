@@ -107,7 +107,7 @@ public class TimerWidget extends AppWidgetProvider {
         Journal journal = Journal.get(context);
         WidgetState state = journal.runInTransaction(() -> {
             JournalDao dao = journal.dao();
-            return new WidgetState(dao.categories(), dao.active(), dao.foregroundRevision(), new HashSet<>(dao.typesWithSubcategories()));
+            return new WidgetState(dao.categories(), dao.activeForegrounds(), dao.foregroundRevision(), new HashSet<>(dao.typesWithSubcategories()));
         });
         AppWidgetManager manager = AppWidgetManager.getInstance(context);
         for (int id : ids) {
@@ -139,13 +139,17 @@ public class TimerWidget extends AppWidgetProvider {
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
         views.setOnClickPendingIntent(R.id.widget_settings, PendingIntent.getActivity(context, id, setup, flags));
 
-        Entry active = state.active;
-        Category activeCategory = active == null ? null : findCategory(state.categories, active.type);
-        String activeName = active == null ? "" : activeCategory == null ? active.type : activeCategory.name;
-        if (active != null && active.subcategoryName != null) activeName += " · " + active.subcategoryName;
-        views.setTextViewText(R.id.widget_status, active == null
-                ? context.getString(R.string.widget_idle)
-                : context.getString(R.string.widget_active, activeName));
+        Entry active = state.active.size() == 1 ? state.active.get(0) : null;
+        String status = context.getString(R.string.widget_idle);
+        if (active != null) {
+            Category category = findCategory(state.categories, active.type);
+            String name = category == null ? active.type : category.name;
+            if (active.subcategoryName != null) name += " · " + active.subcategoryName;
+            status = context.getString(R.string.widget_active, name);
+        } else if (state.active.size() > 1) {
+            status = context.getString(R.string.widget_active_count, state.active.size());
+        }
+        views.setTextViewText(R.id.widget_status, status);
         views.setViewVisibility(R.id.widget_clock, active == null ? View.GONE : View.VISIBLE);
         long age = active == null ? 0 : Math.max(0, System.currentTimeMillis() - active.startTs);
         views.setChronometer(R.id.widget_clock, SystemClock.elapsedRealtime() - age, null, active != null);
@@ -169,11 +173,20 @@ public class TimerWidget extends AppWidgetProvider {
 
     static void bindButton(Context context, RemoteViews views, int control, int id, Category category,
                            WidgetState state, boolean compact) {
-        Entry active = state.active;
-        boolean running = active != null && active.type.equals(category.type);
-        boolean pickSubject = state.typesWithSubcategories.contains(category.type);
+        Entry active = null;
+        int count = 0;
+        for (Entry entry : state.active) {
+            if (entry.type.equals(category.type)) {
+                active = entry;
+                count++;
+            }
+        }
+        boolean running = count > 0;
+        boolean pickSubject = state.typesWithSubcategories.contains(category.type)
+                || count > 1 || (active != null && active.subcategoryId != null);
         String name = category.name;
-        if (running && active.subcategoryName != null) name += " · " + active.subcategoryName;
+        if (count > 1) name += " · " + count;
+        else if (active != null && active.subcategoryName != null) name += " · " + active.subcategoryName;
         int label = running ? R.string.widget_stop_label : R.string.widget_start_label;
         int description = running ? R.string.widget_stop : R.string.widget_start;
         if (pickSubject) {
@@ -187,7 +200,7 @@ public class TimerWidget extends AppWidgetProvider {
         long activeId = active == null ? 0 : active.id;
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         if (pickSubject) {
-            Intent choose = SubcategoryPicker.intent(context, category.type, activeId, state.revision)
+            Intent choose = SubcategoryPicker.intent(context, category.type, -1, state.revision)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             views.setOnClickPendingIntent(control, PendingIntent.getActivity(context, id, choose, flags));
             return;
@@ -285,11 +298,11 @@ public class TimerWidget extends AppWidgetProvider {
 
     static final class WidgetState {
         final List<Category> categories;
-        final Entry active;
+        final List<Entry> active;
         final long revision;
         final Set<String> typesWithSubcategories;
 
-        WidgetState(List<Category> categories, Entry active, long revision, Set<String> typesWithSubcategories) {
+        WidgetState(List<Category> categories, List<Entry> active, long revision, Set<String> typesWithSubcategories) {
             this.categories = categories;
             this.active = active;
             this.revision = revision;

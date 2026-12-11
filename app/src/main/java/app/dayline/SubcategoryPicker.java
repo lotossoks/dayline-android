@@ -7,14 +7,16 @@ import android.os.Bundle;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import static app.dayline.Ui.*;
 
 public final class SubcategoryPicker extends JournalActivity {
     private String type;
-    private long expected, revision;
+    private long revision, request;
     private boolean switching;
-    private record Choices(Category parent, List<Subcategory> items, Entry current) {}
+    private record Choices(Category parent, List<Subcategory> items, List<Entry> active, long revision) {}
 
     static Intent intent(Context context, String type, long expected, long revision) {
         Uri uri = new Uri.Builder().scheme("dayline").authority("select")
@@ -26,34 +28,46 @@ public final class SubcategoryPicker extends JournalActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         type = getIntent().getStringExtra("type");
-        expected = getIntent().getLongExtra("expected", -1);
-        revision = getIntent().getLongExtra("latest", -1);
+        request = getIntent().getLongExtra(Breaks.EXTRA_REQUEST_ID, 0);
         setFinishOnTouchOutside(true);
         setTitle("Выберите подкатегорию");
         background(() -> {
-            JournalDao dao = Journal.get(this).dao();
-            return new Choices(dao.category(type), dao.subcategories(type), dao.active());
+            Journal journal = Journal.get(this);
+            JournalDao dao = journal.dao();
+            return journal.runInTransaction(() -> new Choices(dao.category(type), dao.subcategories(type),
+                    dao.activeForegrounds(), dao.foregroundRevision()));
         }, this::show);
     }
 
     private void show(Choices choices) {
-        Entry active = choices.current();
-        if (choices.parent() == null || (expected >= 0 && (active == null ? 0 : active.id) != expected)) {
+        long expected = getIntent().getLongExtra("expected", -1);
+        long frame = getIntent().getLongExtra("latest", -1);
+        long latest = choices.active().isEmpty() ? 0 : choices.active().get(0).id;
+        revision = choices.revision();
+        if (choices.parent() == null || choices.parent().archived || choices.parent().background
+                || (request == 0 && ((frame >= 0 && frame != revision) || (expected >= 0 && expected != latest)))) {
             message("Таймер уже изменился");
             finish();
             return;
         }
+
         LinearLayout list = column(this);
         pad(list, 16, 14);
         add(list, text(this, choices.parent().name, 22, INK, true), 0);
-        boolean running = active != null && type.equals(active.type);
-        boolean hasStop = false;
-        for (Subcategory item : choices.items()) {
-            boolean selected = running && java.util.Objects.equals(active.subcategoryId, item.id);
-            hasStop |= selected;
-            add(list, button(this, (selected ? "■  " : "▶  ") + item.name, selected, () -> choose(item.id)), 6);
+        Map<Long, Entry> running = new LinkedHashMap<>();
+        for (Entry entry : choices.active()) {
+            if (entry.type.equals(type)) running.put(entry.subcategoryId, entry);
         }
-        if (running && !hasStop) add(list, button(this, "■  Остановить текущую запись", true, () -> choose(null)), 6);
+        for (Subcategory item : choices.items()) {
+            Entry active = running.remove(item.id);
+            option(list, item.name, item.id, request == 0 ? active : null);
+        }
+        if (request == 0) {
+            Entry plain = running.remove(null);
+            if (choices.items().isEmpty() || plain != null) option(list, choices.parent().name, null, plain);
+            // An archived subject remains stoppable until its last open interval ends.
+            for (Entry active : running.values()) option(list, active.subcategoryName, active.subcategoryId, active);
+        }
         add(list, button(this, "Отмена", false, this::finish), 10);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
@@ -62,10 +76,15 @@ public final class SubcategoryPicker extends JournalActivity {
         getWindow().setLayout(Math.min(dp(this, 400), screen - dp(this, 32)), ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    private void choose(Long id) {
+    private void option(LinearLayout list, String name, Long subjectId, Entry active) {
+        long expectedId = active == null ? 0 : active.id;
+        String label = (active == null ? "▶  " : "■  ") + name;
+        add(list, button(this, label, active != null, () -> choose(subjectId, expectedId)), 6);
+    }
+
+    private void choose(Long id, long expectedId) {
         if (switching) return;
         switching = true;
-        long request = getIntent().getLongExtra(Breaks.EXTRA_REQUEST_ID, 0);
         if (request != 0) {
             Breaks.take(this, request, id, changed -> {
                 if (!changed) message("Напоминание уже изменилось");
@@ -74,8 +93,8 @@ public final class SubcategoryPicker extends JournalActivity {
             return;
         }
         background(() -> id == null
-                ? Tracker.switchFromWidget(this, type, expected, revision, System.currentTimeMillis())
-                : Tracker.selectSubject(this, type, id, expected, revision, System.currentTimeMillis()),
+                ? Tracker.switchFromWidget(this, type, expectedId, revision, System.currentTimeMillis())
+                : Tracker.selectSubject(this, type, id, expectedId, revision, System.currentTimeMillis()),
                 changed -> {
                     if (!changed) message("Таймер или список подкатегорий уже изменился");
                     finish();

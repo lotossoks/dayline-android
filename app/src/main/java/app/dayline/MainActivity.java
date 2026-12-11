@@ -29,6 +29,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import app.dayline.core.TimeMath;
@@ -45,9 +46,10 @@ import java.util.concurrent.Executors;
 import static app.dayline.Ui.*;
 
 public final class MainActivity extends Activity {
+    static final String SHOW_TIMERS = "app.dayline.SHOW_TIMERS";
     private static final String TAG = "DaylineJournal";
-    private static final int PAGE_SIZE = 30;
     private static final Locale RU = Locale.forLanguageTag("ru");
+    private static final DateTimeFormatter FEED_DATE = DateTimeFormatter.ofPattern("d MMMM yyyy", RU);
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("d MMM yyyy · HH:mm:ss", RU);
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss", RU);
     // Keep an accepted edit or tap ordered ahead of the replacement Activity's first read.
@@ -72,23 +74,28 @@ public final class MainActivity extends Activity {
 
     private ListView journal;
     private LinearLayout header;
-    private TextView more;
-    private TextView elapsed;
+    private LinearLayout feedHeader;
+    private LinearLayout feedFooter;
+    private final Map<TextView, Long> elapsedClocks = new HashMap<>();
     private TextView reminderButton;
     private long countdownUntil;
     private TextView countdown;
     private long requestId;
     private HistoryAdapter history;
-    private Entry active;
+    private List<Entry> active = Collections.emptyList();
     private TextView dateHeading;
     private boolean resumed;
     private boolean switching;
     private boolean visibleState;
     private boolean notificationPromptPending;
-    private int requestedLimit = PAGE_SIZE;
-    private int historyOffset;
+    private final Runnable refreshFeed = () -> {
+        if (resumed && !switching) refresh();
+    };
+    private LocalDate archiveDay;
+    private boolean scrollToFeed;
     private int scrollPosition;
     private int scrollTop;
+    private long scrollEntryId;
     private static final int EDIT_ENTRY = 42;
     private long revealId;
     private long journalRevision;
@@ -101,10 +108,11 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (saved != null) {
-            requestedLimit = saved.getInt("historyLimit", PAGE_SIZE);
-            historyOffset = saved.getInt("historyOffset");
+            if (saved.containsKey("archiveDay")) archiveDay = LocalDate.ofEpochDay(saved.getLong("archiveDay"));
+            scrollToFeed = saved.getBoolean("scrollToFeed");
             scrollPosition = saved.getInt("scrollPosition");
             scrollTop = saved.getInt("scrollTop");
+            scrollEntryId = saved.getLong("scrollEntryId");
             notificationPromptPending = saved.getBoolean("notificationPromptPending");
             revealId = saved.getLong("revealId");
         }
@@ -117,6 +125,8 @@ public final class MainActivity extends Activity {
 
         IntentFilter changes = new IntentFilter(Tracker.CHANGED);
         changes.addAction(Breaks.CHANGED);
+        changes.addAction(Intent.ACTION_TIME_CHANGED);
+        changes.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, changes, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -135,6 +145,20 @@ public final class MainActivity extends Activity {
         registerReceiver(receiver, changes, "app.dayline.INTERNAL", null);
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (!SHOW_TIMERS.equals(intent.getAction())) return;
+        archiveDay = null;
+        revealId = 0;
+        scrollEntryId = 0;
+        scrollToFeed = false;
+        scrollPosition = 0;
+        scrollTop = 0;
+        visibleState = false;
+        journal.setSelectionFromTop(0, 0);
+        if (resumed) refresh();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
@@ -146,6 +170,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         resumed = false;
         main.removeCallbacks(ticker);
+        main.removeCallbacks(refreshFeed);
         super.onPause();
     }
 
@@ -153,10 +178,11 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         rememberScroll();
         out.putLong("revealId", revealId);
-        out.putInt("historyLimit", requestedLimit);
-        out.putInt("historyOffset", historyOffset);
+        if (archiveDay != null) out.putLong("archiveDay", archiveDay.toEpochDay());
+        out.putBoolean("scrollToFeed", scrollToFeed);
         out.putInt("scrollPosition", scrollPosition);
         out.putInt("scrollTop", scrollTop);
+        out.putLong("scrollEntryId", scrollEntryId);
         out.putBoolean("notificationPromptPending", notificationPromptPending);
         if (commentDialog != null) {
             out.putLong("commentId", commentId);
@@ -201,15 +227,10 @@ public final class MainActivity extends Activity {
         header = column(this);
         add(header, label(this, "Загрузка журнала…"), 8);
         journal.addHeaderView(header, null, false);
-        LinearLayout footer = column(this);
-        more = button(this, "Более ранние записи", false, () -> {
-            requestedLimit += PAGE_SIZE;
-            more.setEnabled(false);
-            refresh();
-        });
-        more.setVisibility(View.GONE);
-        add(footer, more, 4);
-        journal.addFooterView(footer, null, false);
+        feedHeader = column(this);
+        feedFooter = column(this);
+        journal.addHeaderView(feedHeader, null, false);
+        journal.addFooterView(feedFooter, null, false);
         history = new HistoryAdapter();
         journal.setAdapter(history);
         root.addView(journal, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -219,24 +240,21 @@ public final class MainActivity extends Activity {
 
     private void refresh() {
         int version = ++refreshVersion;
-        int limit = requestedLimit;
-        int previousOffset = historyOffset;
+        LocalDate selectedDay = archiveDay;
         long targetId = revealId;
         Context context = getApplicationContext();
         JOURNAL_WORK.execute(() -> {
             try {
-                var dao = Journal.get(context).dao();
+                Journal database = Journal.get(context);
+                var dao = database.dao();
                 List<Category> all = dao.allCategories();
                 List<Category> backgrounds = dao.backgroundCategories();
                 List<Entry> runningBackgrounds = dao.activeBackgrounds();
                 List<Category> categories = dao.categories();
                 long revision = dao.foregroundRevision();
-                Entry current = dao.active();
-                int position = targetId == 0 ? previousOffset : dao.closedPosition(targetId);
-                boolean changePage = position < previousOffset || position >= previousOffset + (long) limit;
-                int offset = changePage ? (position / PAGE_SIZE) * PAGE_SIZE : previousOffset;
-                int pageLimit = changePage ? PAGE_SIZE : limit;
-                List<Entry> entries = dao.recentClosed(pageLimit + 1, offset);
+                List<Entry> current = dao.activeForegrounds();
+                JournalFeed feed = database.runInTransaction(() -> JournalFeed.load(dao,
+                        System.currentTimeMillis(), ZoneId.systemDefault(), selectedDay, targetId));
                 List<String> types = dao.typesWithSubcategories();
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
@@ -245,16 +263,16 @@ public final class MainActivity extends Activity {
                     journalRevision = revision;
                     subjectTypes.clear();
                     subjectTypes.addAll(types);
-                    historyOffset = offset;
-                    requestedLimit = pageLimit;
-                    render(categories, backgrounds, runningBackgrounds, current, entries, pageLimit);
+                    archiveDay = feed.archiveDay();
+                    render(categories, backgrounds, runningBackgrounds, current, feed);
+                    main.removeCallbacks(refreshFeed);
+                    main.postDelayed(refreshFeed, Math.max(0, feed.refreshAt() - System.currentTimeMillis()));
                     offerNotificationPermission();
                 });
             } catch (RuntimeException error) {
                 Log.e(TAG, "Reading journal", error);
                 main.post(() -> {
                     if (!resumed || isFinishing() || version != refreshVersion) return;
-                    more.setEnabled(true);
                     for (TextView control : activityButtons) control.setEnabled(!switching);
                     if (visibleState) {
                         toast("Не удалось обновить журнал");
@@ -268,18 +286,18 @@ public final class MainActivity extends Activity {
     }
 
     private void render(List<Category> categories, List<Category> backgrounds, List<Entry> runningBackgrounds,
-            Entry current, List<Entry> entries, int limit) {
+            List<Entry> current, JournalFeed feed) {
         rememberScroll();
-        if (current == null || active == null || current.id != active.id) countdownUntil = 0;
+        countdownUntil = 0;
         active = current;
         dateHeading.setText(java.time.LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM", RU)));
 
         header.removeAllViews();
         activityButtons.clear();
-        elapsed = null;
+        elapsedClocks.clear();
         countdown = null;
-        if (active != null) add(header, activeCard(), 2);
-        add(header, text(this, "Занятия", 19, INK, true), active == null ? 2 : 14);
+        if (!active.isEmpty()) add(header, activeCard(), 2);
+        add(header, text(this, "Занятия", 19, INK, true), active.isEmpty() ? 2 : 14);
         if (categories.isEmpty()) {
             add(header, button(this, "Настроить категории", false, () -> startActivity(new Intent(this, SettingsActivity.class))), 6);
         } else add(header, activityGrid(categories), 8);
@@ -291,7 +309,7 @@ public final class MainActivity extends Activity {
         Breaks.getStatus(this, status -> {
             if (!resumed || target != reminderButton) return;
             requestId = status.requestId();
-            countdownUntil = active != null && active.id == status.entryId() ? status.countdownUntil() : 0;
+            countdownUntil = status.countdownUntil();
             target.setVisibility(requestId == 0 ? View.GONE : View.VISIBLE);
             updateElapsed();
         });
@@ -299,37 +317,70 @@ public final class MainActivity extends Activity {
             add(header, text(this, "Фоновые отметки", 17, INK, true), 14);
             add(header, backgroundControls(backgrounds, runningBackgrounds), 6);
         }
+        renderFeed(feed);
+        updateElapsed();
+    }
+
+    private void renderFeed(JournalFeed feed) {
+        feedHeader.removeAllViews();
+        feedFooter.removeAllViews();
         LinearLayout feedHeading = row(this);
         weight(feedHeading, text(this, "Лента событий", 21, INK, true));
         feedHeading.addView(iconAction(R.drawable.ic_add, "Добавить запись", () -> editEntry(0)));
-        add(header, feedHeading, 9);
-        if (historyOffset > 0) {
-            add(header, button(this, "К последним записям", false, () -> {
-                historyOffset = 0;
-                requestedLimit = PAGE_SIZE;
-                journal.setSelection(0);
-                refresh();
-            }), 4);
-        } else if (entries.isEmpty()) add(header, label(this, "Здесь появятся завершённые занятия"), 10);
-        gap(header, 12);
-        updateElapsed();
+        add(feedHeader, feedHeading, 9);
+        boolean archive = feed.archiveDay() != null;
+        if (archive) {
+            add(feedHeader, button(this, "К последним 24 часам", false, () -> showFeedDay(null)), 4);
+        } else {
+            add(feedHeader, label(this, "Последние 24 часа"), 2);
+        }
+        LinearLayout days = row(this);
+        String olderLabel = archive ? "День раньше" : "Более ранние записи";
+        if (feed.olderDay() != null) {
+            weight(days, button(this, olderLabel, false, () -> showFeedDay(feed.olderDay())));
+            if (feed.entries().size() > 4)
+                add(feedFooter, button(this, olderLabel, false, () -> showFeedDay(feed.olderDay())), 4);
+        }
+        if (feed.newerDay() != null) {
+            if (days.getChildCount() != 0)
+                days.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 8), 1));
+            weight(days, button(this, "День позже", false, () -> showFeedDay(feed.newerDay())));
+        }
+        if (days.getChildCount() != 0) add(feedHeader, days, 6);
+        if (feed.entries().isEmpty()) {
+            String empty = archive ? "За " + FEED_DATE.format(feed.archiveDay()) + " ранних записей нет"
+                    : "За последние 24 часа нет завершённых записей";
+            add(feedHeader, label(this, empty), 10);
+        }
+        gap(feedHeader, 8);
 
-        more.setVisibility(entries.size() > limit ? View.VISIBLE : View.GONE);
-        more.setEnabled(true);
-        history.entries = entries.subList(0, Math.min(entries.size(), limit));
+        history.feed = feed;
         history.notifyDataSetChanged();
-        if (revealId > 0) {
-            for (int i = 0; i < history.entries.size(); i++) {
-                if (history.entries.get(i).id == revealId) {
+        if (scrollToFeed) {
+            scrollPosition = journal.getHeaderViewsCount() - 1;
+            scrollTop = 0;
+            scrollEntryId = 0;
+            scrollToFeed = false;
+        }
+        long anchor = revealId != 0 ? revealId : scrollEntryId;
+        if (anchor > 0) {
+            for (int i = 0; i < feed.entries().size(); i++) {
+                if (feed.entries().get(i).id == anchor) {
                     scrollPosition = journal.getHeaderViewsCount() + i;
-                    scrollTop = 0;
+                    if (revealId != 0) scrollTop = 0;
                     break;
                 }
             }
-            revealId = 0;
         }
+        revealId = 0;
         journal.setSelectionFromTop(scrollPosition, scrollTop);
         visibleState = true;
+    }
+
+    private void showFeedDay(LocalDate day) {
+        archiveDay = day;
+        scrollToFeed = true;
+        refresh();
     }
 
     private void editEntry(long id) {
@@ -359,37 +410,36 @@ public final class MainActivity extends Activity {
         if (!visibleState || journal.getChildCount() == 0) return;
         scrollPosition = journal.getFirstVisiblePosition();
         scrollTop = journal.getChildAt(0).getTop() - journal.getPaddingTop();
+        scrollEntryId = journal.getItemIdAtPosition(scrollPosition);
     }
 
     private View activeCard() {
         LinearLayout box = card(this);
         pad(box, 14, 11);
         box.setBackground(bg(0xff164c3d, 0, 16, this));
-        Entry current = active;
-        LinearLayout top = row(this);
-        LinearLayout details = column(this);
-        add(details, text(this, "Сейчас идёт", 12, 0xffc4dcce, false), 0);
-        String name = activityName(current.type) + (current.subcategoryName == null ? "" : " · " + current.subcategoryName);
-        add(details, text(this, name, 20, WHITE, true), 2);
-        weight(top, details);
-        top.addView(button(this, "Стоп", false, () -> switchActivity(current.type)));
-        add(box, top, 0);
-        LinearLayout bottom = row(this);
-        LinearLayout time = column(this);
-        elapsed = text(this, "", 23, WHITE, true);
-        add(time, elapsed, 0);
+        add(box, text(this, "Сейчас идёт", 13, 0xffc4dcce, false), 0);
+        for (Entry entry : active) {
+            String name = activityName(entry.type) + (entry.subcategoryName == null ? "" : " · " + entry.subcategoryName);
+            LinearLayout actions = row(this);
+            LinearLayout details = column(this);
+            add(details, text(this, name, 17, WHITE, true), 0);
+            TextView elapsed = text(this, "", 16, WHITE, false);
+            elapsedClocks.put(elapsed, entry.startTs);
+            add(details, elapsed, 0);
+            weight(actions, details);
+            ImageButton comment = iconAction(R.drawable.ic_edit, (hasComment(entry) ? "Изменить комментарий" : "Добавить комментарий")
+                    + (active.size() == 1 ? "" : " · " + name), () -> editComment(entry));
+            actions.addView(comment);
+            actions.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 6), 1));
+            TextView stop = button(this, "Стоп", false, () -> switchActivity(entry.type, entry.id));
+            stop.setContentDescription("Завершить · " + name);
+            activityButtons.add(stop);
+            actions.addView(stop);
+            add(box, actions, 4);
+            if (hasComment(entry)) add(box, text(this, entry.comment, 14, WHITE, false), 2);
+        }
         countdown = text(this, "", 13, 0xffdeeddf, false);
-        add(time, countdown, 1);
-        weight(bottom, time);
-        String action = hasComment(current) ? "Изменить комментарий" : "Добавить комментарий";
-        TextView comment = button(this, "Комментарий", false, () -> editComment(current));
-        comment.setContentDescription(action);
-        comment.setTextColor(WHITE);
-        comment.setTextSize(13);
-        comment.setBackground(new RippleDrawable(ColorStateList.valueOf(0x30ffffff), bg(0xff306454,0,12,this), null));
-        bottom.addView(comment);
-        add(box, bottom, 3);
-        if (hasComment(current)) add(box, text(this, current.comment, 14, WHITE, false), 5);
+        add(box, countdown, 2);
         return box;
     }
 
@@ -442,14 +492,17 @@ public final class MainActivity extends Activity {
                 pair.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 8), 1));
             }
             Category category = categories.get(i);
-            boolean running = active != null && active.type.equals(category.type);
+            boolean anyRunning = active.stream().anyMatch(entry -> entry.type.equals(category.type));
+            long plainId = active.stream().filter(entry -> entry.type.equals(category.type) && entry.subcategoryId == null)
+                    .mapToLong(entry -> entry.id).findFirst().orElse(0);
             boolean pick = subjectTypes.contains(category.type);
+            boolean running = pick ? anyRunning : plainId > 0;
             TextView control = button(this, category.name + (pick ? "  ›" : running ? "  ■" : ""),
                     running, () -> {
                 if (pick) {
                     notificationPromptPending = true;
-                    startActivity(SubcategoryPicker.intent(this, category.type, active == null ? 0 : active.id, journalRevision));
-                } else switchActivity(category.type);
+                    startActivity(SubcategoryPicker.intent(this, category.type, -1, journalRevision));
+                } else switchActivity(category.type, plainId);
             });
             control.setMinHeight(dp(this, 48));
             control.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -470,11 +523,10 @@ public final class MainActivity extends Activity {
         return grid;
     }
 
-    private void switchActivity(String type) {
+    private void switchActivity(String type, long expectedId) {
         if (switching) return;
         switching = true;
         ++refreshVersion;
-        long expectedId = active == null ? 0 : active.id;
         long now = System.currentTimeMillis();
         for (TextView control : activityButtons) control.setEnabled(false);
         Context context = getApplicationContext();
@@ -502,9 +554,8 @@ public final class MainActivity extends Activity {
     }
 
     private void updateElapsed() {
-        if (elapsed == null || active == null) return;
         long now = System.currentTimeMillis();
-        elapsed.setText(TimeMath.clock(now - active.startTs));
+        elapsedClocks.forEach((view, start) -> view.setText(TimeMath.clock(Math.max(0, now - start))));
         if (countdown != null) {
             countdown.setVisibility(countdownUntil > now ? View.VISIBLE : View.GONE);
             if (countdownUntil > now) countdown.setText("До перерыва · " + TimeMath.clock(countdownUntil - now + 999));
@@ -584,7 +635,7 @@ public final class MainActivity extends Activity {
 
     private void offerNotificationPermission() {
         if (commentDialog != null) return;
-        if (notificationPromptPending || active != null) {
+        if (notificationPromptPending || !active.isEmpty()) {
             notificationPromptPending = false;
             requestNotifications();
         }
@@ -603,22 +654,23 @@ public final class MainActivity extends Activity {
     }
 
     private final class HistoryAdapter extends BaseAdapter {
-        List<Entry> entries = Collections.emptyList();
+        JournalFeed feed;
 
-        @Override public int getCount() { return entries.size(); }
-        @Override public Entry getItem(int position) { return entries.get(position); }
+        @Override public int getCount() { return feed == null ? 0 : feed.entries().size(); }
+        @Override public Entry getItem(int position) { return feed.entries().get(position); }
         @Override public long getItemId(int position) { return getItem(position).id; }
         @Override public boolean hasStableIds() { return true; }
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             Entry entry = getItem(position);
             HistoryRow row = recycled instanceof HistoryRow ? (HistoryRow) recycled : new HistoryRow();
-            row.bind(entry);
+            row.bind(entry, feed.startsDay(position) ? FEED_DATE.format(feed.completionDay(position)) : null, feed.zone());
             return row;
         }
     }
 
     private final class HistoryRow extends LinearLayout {
+        private final TextView dayHeading;
         private final TextView name;
         private final TextView range;
         private final TextView comment;
@@ -629,6 +681,10 @@ public final class MainActivity extends Activity {
         HistoryRow() {
             super(MainActivity.this);
             setOrientation(VERTICAL);
+            dayHeading = text(MainActivity.this, "", 16, INK, true);
+            pad(dayHeading, 0, 7);
+            if (Build.VERSION.SDK_INT >= 28) dayHeading.setAccessibilityHeading(true);
+            add(this, dayHeading, 0);
             LinearLayout box = card(MainActivity.this);
             name = text(MainActivity.this, "", 17, INK, true);
             range = label(MainActivity.this, "");
@@ -647,8 +703,10 @@ public final class MainActivity extends Activity {
             gap(this, 10);
         }
 
-        void bind(Entry entry) {
+        void bind(Entry entry, String heading, ZoneId zone) {
             this.entry = entry;
+            dayHeading.setVisibility(heading == null ? GONE : VISIBLE);
+            dayHeading.setText(heading);
             String category = activityName(entry.type);
             String title = entry.subcategoryName == null || entry.subcategoryName.isEmpty()
                     ? category : category + " · " + entry.subcategoryName;
@@ -659,7 +717,6 @@ public final class MainActivity extends Activity {
             name.setCompoundDrawablesRelative(dot, null, null, null);
             name.setCompoundDrawablePadding(dp(MainActivity.this, 8));
             duration.setText(durationLabel(entry.endTs - entry.startTs));
-            ZoneId zone = ZoneId.systemDefault();
             var start = Instant.ofEpochMilli(entry.startTs).atZone(zone);
             var end = Instant.ofEpochMilli(entry.endTs).atZone(zone);
             range.setText(DATE_TIME.format(start) + " — "

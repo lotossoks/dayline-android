@@ -13,8 +13,10 @@ public final class DaylineInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             int checks = JournalChecks.run(getTargetContext());
+            int feedChecks = JournalFeedChecks.run(getTargetContext());
             int breakChecks = BreakTimelineChecks.run(getTargetContext());
             int backups = BackupChecks.run(getTargetContext());
+            if ("true".equals(options.getString("feed"))) new JournalSmoke(this).runFeed();
             if ("true".equals(options.getString("compact"))) new CompactWidgetChecks(this).run();
             if ("true".equals(options.getString("editor"))) new JournalSmoke(this).runEditor();
             if ("true".equals(options.getString("slider"))) BreakSliderChecks.run(this);
@@ -30,11 +32,12 @@ public final class DaylineInstrumentation extends Instrumentation {
                 else smoke.runBackground();
             }
             if ("true".equals(options.getString("subjects"))) new JournalSmoke(this).runSubjects();
-            result.putString("stream", "PASS: " + checks + " journal checks, " + breakChecks + " break timeline checks, " + backups + " backup checks. Slider=" + options.getString("slider", "false")
+            result.putString("stream", "PASS: " + checks + " journal checks, " + feedChecks + " feed checks, " + breakChecks + " break timeline checks, " + backups + " backup checks. Slider=" + options.getString("slider", "false")
                     + " Compact=" + options.getString("compact", "false")
                     + " Calendar=" + options.getString("calendar", "false")
                     + " Background=" + options.getString("background", "false")
                     + " Subjects=" + options.getString("subjects", "false")
+                    + " FeedUI=" + options.getString("feed", "false")
                     + " Editor=" + options.getString("editor", "false") + " UI=" + options.getString("smoke") + "\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {

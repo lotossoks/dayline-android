@@ -9,6 +9,7 @@
     <string name="widget_empty">Добавьте занятия в Dayline</string>
     <string name="widget_idle">Таймер остановлен</string>
     <string name="widget_active">Сейчас идёт: %1$s</string>
+    <string name="widget_active_count">Активных таймеров: %1$d</string>
     <string name="widget_start_label">▶ %1$s</string>
     <string name="widget_stop_label">■ %1$s</string>
     <string name="widget_start">Запустить %1$s</string>

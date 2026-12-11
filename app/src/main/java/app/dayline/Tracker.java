@@ -4,7 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 
-/** Both launcher and app submit compare-and-switch commands to the same Room transaction. */
+/** Launcher, app and notification commands share the same transactional timer checks. */
 final class Tracker {
     static final String CHANGED = "app.dayline.JOURNAL_CHANGED";
 
@@ -23,12 +23,11 @@ final class Tracker {
     private static boolean change(Context context, String type, Long subject, boolean selected, long expectedId, long expectedRevision, long now) {
         Context c = context.getApplicationContext();
         JournalDao dao = Journal.get(c).dao();
-        Entry before = dao.active();
         boolean changed = selected ? dao.switchSubject(type, subject, expectedId, expectedRevision, now)
                 : dao.switchTo(type, expectedId, expectedRevision, now);
         if (!changed) return false;
         // The local transaction has committed. A failed OS service must not report this tap as failed.
-        if (before != null) dispatch(() -> SyncWork.calendar(c));
+        if (expectedId > 0) dispatch(() -> SyncWork.calendar(c));
         dispatch(() -> notifyViews(c));
         dispatch(() -> Breaks.refresh(c));
         return true;

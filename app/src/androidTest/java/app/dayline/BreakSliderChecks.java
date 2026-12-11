@@ -45,10 +45,10 @@ public final class BreakSliderChecks {
         SupportSQLiteDatabase db = journal.getOpenHelper().getWritableDatabase();
         long startedAt = System.currentTimeMillis();
         long interval = TimeUnit.MINUTES.toMillis(Breaks.threshold(context));
-        check(journal.dao().active() == null, "Break UI check requires an idle test journal");
+        check(journal.dao().activeForegrounds().isEmpty(), "Break UI check requires an idle test journal");
         db.execSQL("DELETE FROM break_reminder");
         check(journal.dao().switchTo("work", 0, startedAt), "start an opted-in category");
-        long workId = journal.dao().active().id;
+        long workId = journal.dao().activeSubject("work", null).id;
         long from = System.currentTimeMillis();
         try {
             checkCategorySwitch(context, journal.dao(), startedAt);
@@ -64,15 +64,29 @@ public final class BreakSliderChecks {
                         && timer.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER)
                         && timer.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN);
             }, "ongoing notification counts down to the entry deadline while Dayline is in the background");
+            PendingIntent stopWork = posted(context, "active_timers").actions[0].actionIntent;
+            check(journal.dao().switchTo("move", 0, System.currentTimeMillis()), "start an overlapping timer");
+            Breaks.refresh(context);
+            await(() -> {
+                Notification timer = posted(context, "active_timers");
+                if (timer == null || timer.actions == null || timer.actions.length != 1) return false;
+                String labels = String.valueOf(timer.extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+                return timer.when == startedAt + interval && timer.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN)
+                        && labels.contains(journal.dao().category("work").name) && labels.contains(journal.dao().category("move").name)
+                        && "Открыть таймеры".contentEquals(timer.actions[0].title);
+            }, "parallel notification names both timers and opens their list with a shared countdown");
             instrumentation.runOnMainSync(stale::finish);
             check(snoozes(journal, from) == 0, "stale notification leaves the journal untouched");
 
             // Advance the fixture close to its deadline, then let the real scheduled wake deliver it.
-            db.execSQL("UPDATE event SET start_ts = ? WHERE id = ?",
-                    new Object[]{System.currentTimeMillis() - interval + 1500, workId});
+            long earlier = System.currentTimeMillis() - interval + 1500;
+            journal.runInTransaction(() -> {
+                db.execSQL("UPDATE event SET start_ts=? WHERE id=?", new Object[]{earlier, workId});
+                db.execSQL("UPDATE break_reminder SET series_start=? WHERE singleton=1", new Object[]{earlier});
+            });
             Breaks.refresh(context);
             await(() -> posted(context, "break_reminders") != null, "threshold posts a break notification in background");
-            check(journal.dao().active().id == workId, "crossing the threshold keeps the same timer running");
+            check(journal.dao().activeSubject("work", null).id == workId, "crossing the threshold keeps the same timer running");
             long requestId;
             try (var row = db.query("SELECT request_id FROM break_reminder WHERE singleton = 1")) {
                 check(row.moveToFirst(), "persisted reminder");
@@ -151,26 +165,32 @@ public final class BreakSliderChecks {
             awaitNode(SKIP);
             check(awaitNode(TAKE).performAction(AccessibilityNodeInfo.ACTION_CLICK), "take a break");
             await(current::isFinishing, "taking a break returns from the reminder");
-            Entry breakEntry = journal.dao().active();
-            check(breakEntry != null && "break".equals(breakEntry.type),
-                    "taking a break started the break category");
+            Entry breakEntry = journal.dao().activeSubject("break", null);
+            check(breakEntry != null && journal.dao().activeSubject("work", null).id == workId,
+                    "taking a break starts rest and keeps work running");
+            check(!action(result -> Breaks.take(context, requestId, null, result)),
+                    "taking a break twice leaves the already-running rest alone");
+            stopWork.send();
+            await(() -> journal.dao().entry(workId).endTs != null, "previous notification's Stop matches the original work timer");
+            check(journal.dao().activeSubject("break", null).id == breakEntry.id
+                            && journal.dao().activeSubject("move", null) != null,
+                    "a targeted stop preserves the other running timers");
 
-            long resumed = Math.max(breakEntry.startTs + 1, System.currentTimeMillis() - 1);
-            check(journal.dao().switchTo("work", breakEntry.id, resumed), "resume work after a break");
+            // Start the next fixture series far enough in the past to exercise skip without a real-time delay.
+            check(journal.dao().switchTo("work", 0, System.currentTimeMillis() - interval - 1000),
+                    "start the next work series");
             long newRequest = requestId + 1;
-            // Advance the entire test timeline so the next entry is also due.
-            db.execSQL("UPDATE event SET start_ts = start_ts - ?, end_ts = end_ts - ? WHERE id >= ?",
-                    new Object[]{interval + 1000, interval + 1000, workId});
             current = open(context, newRequest);
             check(awaitNode(SKIP).performAction(AccessibilityNodeInfo.ACTION_CLICK), "skip today's break");
             await(current::isFinishing, "skipping returns from the reminder");
-            check(journal.dao().active() != null && "work".equals(journal.dao().active().type),
+            check(journal.dao().activeSubject("work", null) != null,
                     "skipping leaves work active");
             check(!action(result -> Breaks.snooze(context, newRequest, result)),
                     "skip pauses reminders for the rest of the day");
         } finally {
-            Entry active = journal.dao().active();
-            if (active != null) journal.dao().switchTo(active.type, active.id, System.currentTimeMillis());
+            for (Entry active : journal.dao().activeForegrounds()) {
+                journal.dao().switchTo(active.type, active.id, System.currentTimeMillis());
+            }
             // Clear the fixture and let the next check start from an idle journal.
             db.execSQL("DELETE FROM metric WHERE event_id >= ?", new Object[]{workId});
             db.execSQL("DELETE FROM event WHERE id >= ?", new Object[]{workId});

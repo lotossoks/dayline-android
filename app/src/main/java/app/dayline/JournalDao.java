@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Set;
 
 @Dao
-public abstract class JournalDao {
+public abstract class JournalDao extends BreakSeriesDao {
     @Query("""
             SELECT * FROM category WHERE archived=0 AND background=0
             ORDER BY CASE type WHEN 'sleep' THEN 0 WHEN 'break' THEN 1 WHEN 'move' THEN 2
@@ -84,6 +84,7 @@ public abstract class JournalDao {
         if (changes.archived || (existing != null && (existing.archived || existing.background != changes.background)))
             throw new IllegalArgumentException("Категория недоступна");
         upsertCategory(changes);
+        if (existing != null && existing.remindBreak != changes.remindBreak) syncBreakSeries();
         if (existing == null || existing.color == changes.color) return false;
         LocalDate today = LocalDate.now(clock);
         long from = today.minusDays(6).atStartOfDay(clock.getZone()).toInstant().toEpochMilli();
@@ -121,11 +122,18 @@ public abstract class JournalDao {
         if (markCategoryArchived(type) == 0) return false;
         archiveChildren(type);
         closeCategoryIntervals(type, now);
+        syncBreakSeries();
         return true;
     }
 
     @Query("SELECT e.* FROM event e JOIN category c ON c.type=e.type WHERE e.end_ts IS NULL AND c.background=0 ORDER BY e.id DESC LIMIT 1")
     public abstract Entry active();
+
+    @Query("SELECT e.* FROM event e JOIN category c ON c.type=e.type WHERE e.end_ts IS NULL AND c.background=0 ORDER BY e.id DESC")
+    public abstract List<Entry> activeForegrounds();
+
+    @Query("SELECT * FROM event WHERE type=:type AND subcategory_id IS :subject AND end_ts IS NULL ORDER BY id DESC LIMIT 1")
+    public abstract Entry activeSubject(String type, Long subject);
 
     @Query("SELECT e.* FROM event e JOIN category c ON c.type=e.type WHERE e.end_ts IS NULL AND c.background=1 ORDER BY e.id")
     public abstract List<Entry> activeBackgrounds();
@@ -141,12 +149,14 @@ public abstract class JournalDao {
 
     public List<Entry> recentClosed(int limit) { return recentClosed(limit, 0); }
 
-    @Query("""
-            SELECT COUNT(*) FROM event newer JOIN event target ON target.id=:id
-            WHERE newer.end_ts IS NOT NULL AND
-                (newer.start_ts > target.start_ts OR (newer.start_ts=target.start_ts AND newer.id > target.id))
-            """)
-    public abstract int closedPosition(long id);
+    @Query("SELECT * FROM event WHERE end_ts >= :from AND end_ts < :until ORDER BY end_ts DESC, id DESC")
+    abstract List<Entry> closedForFeed(long from, long until);
+
+    @Query("SELECT MAX(end_ts) FROM event WHERE end_ts < :before")
+    abstract Long lastClosedEndBefore(long before);
+
+    @Query("SELECT MIN(end_ts) FROM event WHERE end_ts >= :from")
+    abstract Long firstClosedEndFrom(long from);
 
     @Query("SELECT * FROM event ORDER BY start_ts DESC, id DESC LIMIT :limit")
     public abstract List<Entry> recent(int limit);
@@ -279,16 +289,13 @@ public abstract class JournalDao {
         return true;
     }
 
-    /**
-     * -1 accepts the current timer unconditionally, 0 expects idle, and a positive ID expects
-     * that exact timer. Returns whether the request changed the journal.
-     */
+    /** Zero starts a plain category timer. A positive ID stops that exact open entry in the category. */
     @Transaction
     public boolean switchTo(String type, long expectedId, long now) {
         return switchTimer(type, null, false, expectedId, now);
     }
 
-    /** A widget frame may also check that the journal has not made a full idle-to-idle cycle. */
+    /** The revision also rejects stale idle commands after a complete start/stop cycle. */
     @Transaction
     public boolean switchTo(String type, long expectedId, long expectedRevision, long now) {
         if (expectedRevision != -1 && foregroundRevision() != expectedRevision) return false;
@@ -302,22 +309,22 @@ public abstract class JournalDao {
     }
 
     private boolean switchTimer(String type, Long subcategoryId, boolean pickSubject, long expectedId, long now) {
-        Entry current = active();
-        long activeId = current == null ? 0 : current.id;
-        if (expectedId != -1 && activeId != expectedId) return false;
         Category target = category(type);
-        if (target == null || target.archived || target.background) return false;
+        if (target == null || target.archived || target.background || expectedId < 0) return false;
 
-        Subcategory subject = subcategoryId == null ? null : subcategory(subcategoryId);
-        boolean stopping = current != null && current.type.equals(type)
-                && (!pickSubject || java.util.Objects.equals(current.subcategoryId, subcategoryId));
-        if (!stopping && subcategoryId == null && !subcategories(type).isEmpty()) return false;
-        if (subcategoryId != null && !stopping && (subject == null || subject.archived || !subject.type.equals(type))) return false;
-        if (current != null) {
-            now = Math.max(now, current.startTs);
-            closeEvent(current.id, now);
-            if (stopping) return true;
+        if (expectedId > 0) {
+            Entry current = entry(expectedId);
+            if (current == null || current.endTs != null || !current.type.equals(type)) return false;
+            if (pickSubject && !java.util.Objects.equals(current.subcategoryId, subcategoryId)) return false;
+            closeEvent(current.id, Math.max(current.startTs, now));
+            syncBreakSeries();
+            return true;
         }
+
+        if (activeSubject(type, subcategoryId) != null) return false;
+        Subcategory subject = subcategoryId == null ? null : subcategory(subcategoryId);
+        if (subcategoryId == null && !subcategories(type).isEmpty()) return false;
+        if (subcategoryId != null && (subject == null || subject.archived || !subject.type.equals(type))) return false;
 
         Entry next = new Entry();
         next.type = type;
@@ -326,9 +333,8 @@ public abstract class JournalDao {
         next.subcategoryName = subject == null ? null : subject.name;
         long id = insertForeground(next);
         if (firstTrackedId() == 0) log(JournalMetric.TRACKING_START, now, id);
-        if (current != null) log(JournalMetric.GAPLESS_SWITCH, now, id);
-
         if (Category.BREAK.equals(target.role)) log(JournalMetric.BREAK_START, now, id);
+        syncBreakSeries();
         return true;
     }
 

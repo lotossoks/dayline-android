@@ -58,11 +58,11 @@ final class JournalSmoke {
         }, "input " + hint);
     }
 
-    private void open() {
-        test.startActivitySync(new Intent(context, MainActivity.class)
+    private Activity open() {
+        return test.startActivitySync(new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
     }
-    private boolean active(String type) { Entry e = dao.active(); return e != null && type.equals(e.type); }
+    private boolean active(String type) { return dao.activeOfType(type) != null; }
 
     private void tapReachable(String label) {
         int[] direction = {AccessibilityNodeInfo.ACTION_SCROLL_FORWARD};
@@ -120,6 +120,76 @@ final class JournalSmoke {
         }, "accept " + action);
     }
 
+    void runFeed() {
+        if (Build.VERSION.SDK_INT < 29) throw new AssertionError("Feed UI test requires API 29+");
+        long day = 86_400_000L;
+        java.util.List<Long> fixtures = new java.util.ArrayList<>();
+        try {
+            long now = System.currentTimeMillis();
+            java.util.Set<Long> today = new java.util.HashSet<>();
+            for (int i = 0; i < 36; i++) today.add(feedFixture(fixtures, now - 60_000 - i));
+            long distant = feedFixture(fixtures, now - 4 * day);
+            long expiring = feedFixture(fixtures, System.currentTimeMillis() - day + 8000);
+            Activity screen = open();
+            await(() -> {
+                var ids = feedIds();
+                return ids.containsAll(today) && ids.contains(expiring) && !ids.contains(distant);
+            }, "ordinary feed includes >30 recent entries");
+            await(() -> {
+                var ids = feedIds();
+                return ids.containsAll(today) && !ids.contains(expiring);
+            }, "while still open, the feed drops a closure older than 24h");
+            tapReachable("Более ранние записи");
+            await(() -> feedIds().contains(expiring), "one tap opens the first older day");
+            tapReachable("День раньше");
+            await(() -> {
+                var ids = feedIds();
+                return !ids.isEmpty() && !ids.contains(expiring) && !ids.containsAll(today);
+            }, "next nonempty earlier day");
+            var selected = feedIds();
+            int rotation = screen.getWindowManager().getDefaultDisplay().getRotation();
+            try {
+                test.getUiAutomation().setRotation((rotation + 1) % 4);
+                await(() -> screen.isDestroyed() && feedIds().equals(selected), "selected archive day survives rotation");
+            } finally {
+                test.getUiAutomation().setRotation(rotation);
+                test.getUiAutomation().setRotation(android.app.UiAutomation.ROTATION_UNFREEZE);
+            }
+            tapReachable("День позже");
+            await(() -> feedIds().contains(expiring), "forward one archive day");
+            tapReachable("К последним 24 часам");
+            await(() -> {
+                var ids = feedIds();
+                return ids.containsAll(today) && !ids.contains(expiring);
+            }, "return from archive to the rolling window");
+        } finally {
+            for (long id : fixtures) dao.deleteClosed(id);
+        }
+    }
+
+    private long feedFixture(java.util.List<Long> fixtures, long end) {
+        Entry entry = new Entry();
+        entry.type = "office";
+        entry.startTs = end - 1000;
+        entry.endTs = end;
+        long id = dao.insertEvent(entry);
+        fixtures.add(id);
+        return id;
+    }
+
+    private java.util.Set<Long> feedIds() {
+        java.util.Set<Long> ids = new java.util.HashSet<>();
+        test.runOnMainSync(() -> {
+            for (View root : WindowInspector.getGlobalWindowViews()) {
+                android.widget.ListView list = findView(root, android.widget.ListView.class);
+                if (list == null || !list.isShown()) continue;
+                for (int i = 0; i < list.getCount(); i++)
+                    if (list.getItemAtPosition(i) instanceof Entry entry) ids.add(entry.id);
+            }
+        });
+        return ids;
+    }
+
     void runSubjects() {
         open();
         Entry current = dao.active();
@@ -138,9 +208,15 @@ final class JournalSmoke {
             var root = test.getUiAutomation().getRootInActiveWindow();
             return root != null && !root.findAccessibilityNodeInfosByText("До перерыва").isEmpty();
         }, "main screen countdown");
-        tap("Выбрать подкатегорию · Учёба");
-        tap("■  Матан");
-        await(() -> dao.active() == null, "stop selected subject");
+        tapReachable("Выбрать подкатегорию · Учёба");
+        tap("▶  Микра");
+        await(() -> dao.activeForegrounds().size() == 2, "two subjects run independently");
+        tapReachable("Завершить · Учёба · Матан");
+        await(() -> dao.activeForegrounds().size() == 1 && "Микра".equals(dao.active().subcategoryName),
+                "card stop leaves the other subject running");
+        tapReachable("Выбрать подкатегорию · Учёба");
+        tap("■  Микра");
+        await(() -> dao.active() == null, "stop remaining subject");
         tap("Настройки");
         tap("Категории");
         tap("Перемещение");
@@ -268,13 +344,14 @@ final class JournalSmoke {
     void runEditor() {
         if (dao.active() != null || dao.pendingDraft() != null) throw new AssertionError("Use an idle test journal");
         String note = "Проверка ручной записи " + SystemClock.elapsedRealtime();
-        LocalDate today = LocalDate.now(), yesterday = today.minusDays(1);
+        LocalDate today = LocalDate.now(), endDay = today.minusDays(3), startDay = endDay.minusDays(1);
         ZoneId zone = ZoneId.systemDefault();
-        long start = yesterday.atTime(23, 59).atZone(zone).toInstant().toEpochMilli();
-        long end = today.atStartOfDay(zone).toInstant().toEpochMilli();
-        // A backdated entry must come into view even with a full first page of newer events.
+        long start = startDay.atTime(23, 59).atZone(zone).toInstant().toEpochMilli();
+        long end = endDay.atStartOfDay(zone).toInstant().toEpochMilli();
+        long recentEnd = today.atStartOfDay(zone).toInstant().toEpochMilli();
+        // Saving an entry older than the rolling window must open its day and scroll it into view.
         java.util.ArrayList<Long> newer = new java.util.ArrayList<>();
-        for (int i = 0; i < 31; i++) newer.add(dao.saveClosed(0, "break", end, end, null));
+        for (int i = 0; i < 31; i++) newer.add(dao.saveClosed(0, "break", recentEnd, recentEnd, null));
         open();
         Instrumentation.ActivityMonitor monitor = test.addMonitor("app.dayline.EntryEditorActivity", null, false);
         try {
@@ -292,7 +369,8 @@ final class JournalSmoke {
             tapReachable("Выберите подкатегорию");
             tapReachable("Матан");
             String dateToday = today.format(DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT));
-            pick("Дата начала, " + dateToday, DatePicker.class, p -> p.updateDate(yesterday.getYear(), yesterday.getMonthValue()-1, yesterday.getDayOfMonth()));
+            pick("Дата начала, " + dateToday, DatePicker.class, p -> p.updateDate(startDay.getYear(), startDay.getMonthValue()-1, startDay.getDayOfMonth()));
+            pick("Дата окончания, " + dateToday, DatePicker.class, p -> p.updateDate(endDay.getYear(), endDay.getMonthValue()-1, endDay.getDayOfMonth()));
             pick("Время начала", TimePicker.class, p -> { p.setHour(23); p.setMinute(59); });
             pick("Время окончания", TimePicker.class, p -> { p.setHour(0); p.setMinute(0); });
             enter("Комментарий", note);
@@ -318,7 +396,7 @@ final class JournalSmoke {
         if (edited.startTs != start + 321 || edited.endTs != end + 654 || !created.subcategoryId.equals(edited.subcategoryId)) {
             throw new AssertionError("comment edit preserved exact timestamps and subject");
         }
-        tapReachable("Изменить запись · Учёба · Матан · " + when);
+        tap("Изменить запись · Учёба · Матан · " + when);
         tapReachable("Удалить");
         tapReachable("Отмена");
         if (dao.entry(created.id) == null) throw new AssertionError("cancel deletion retained entry");
@@ -338,14 +416,28 @@ final class JournalSmoke {
         enter("Комментарий", "Разобрать почту");
         tap("Сохранить");
         await(() -> "Разобрать почту".equals(dao.entry(workId).comment), "current comment saved");
-        tap("Запустить Перемещение"); await(() -> active("move"), "app switched to movement");
-        if (!dao.entry(workId).endTs.equals(dao.active().startTs)) throw new AssertionError("non-contiguous switch");
+        tap("Запустить Перемещение"); await(() -> active("move"), "second timer starts");
+        long moveId = dao.activeOfType("move").id;
+        if (dao.entry(workId).endTs != null) throw new AssertionError("movement closed work");
         await(() -> find("Остановить Перемещение") != null, "movement shown");
-        tap("Запустить Сон");
+        tapReachable("Запустить Сон");
         await(() -> active("sleep"), "sleep starts without a task dialog");
         if (find("Темы для психолога") != null || dao.pendingDraft() != null)
             throw new AssertionError("retired actions still offered");
-        tap("Остановить Сон"); await(() -> dao.active() == null, "stop from app");
+        tapReachable("Завершить · Перемещение");
+        await(() -> !active("move") && active("sleep") && active("work"), "individual card stop");
+        tapReachable("Остановить Сон");
+        await(() -> !active("sleep") && active("work"), "individual category stop");
+        tapReachable("Остановить Работа");
+        await(() -> dao.active() == null, "all explicitly stopped");
+        if (SyncWork.prefs(context).contains("calendarId")) {
+            await(() -> dao.entry(workId).calendarEventId != null && dao.entry(moveId).calendarEventId != null,
+                    "both overlapping intervals reached the calendar");
+            Entry work = dao.entry(workId), move = dao.entry(moveId);
+            if (work.calendarEventId.equals(move.calendarEventId) || work.startTs > move.startTs
+                    || work.endTs < move.endTs || !"Разобрать почту".equals(work.comment))
+                throw new AssertionError("overlapping timers lost their individual records");
+        }
         tap("Настройки");
         tap("Категории");
         tap("Добавить категорию");
@@ -361,10 +453,12 @@ final class JournalSmoke {
         context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         tap("Запустить Работа"); await(() -> active("work"), "launcher starts journal");
         await(() -> find("Остановить Работа") != null, "launcher shows the updated widget before switching");
-        tap("Запустить Отдых"); await(() -> active("break"), "launcher switches journal");
+        tap("Запустить Отдых"); await(() -> active("break") && active("work"), "launcher starts a second timer");
         AccessibilityNodeInfo root = test.getUiAutomation().getRootInActiveWindow();
         if (root == null || context.getPackageName().contentEquals(root.getPackageName())) throw new AssertionError("widget opened app");
-        tap("Остановить Отдых"); await(() -> dao.active() == null, "launcher stops journal");
+        tap("Остановить Отдых"); await(() -> !active("break") && active("work"), "launcher stops only rest");
+        await(() -> find("Запустить Отдых") != null, "launcher refresh after stopping rest");
+        tap("Остановить Работа"); await(() -> dao.active() == null, "launcher stops work");
         tap("Настроить занятия виджета");
         tap("Чтение"); tap("Учёба"); tap("Сохранить виджет");
         tap("Запустить Чтение");
@@ -378,8 +472,12 @@ final class JournalSmoke {
         tap("Выбрать подкатегорию · Учёба · Матан");
         tap("▶  Микра");
         await(() -> dao.active() != null && "Микра".equals(dao.active().subcategoryName), "widget switches subjects");
-        tap("Выбрать подкатегорию · Учёба · Микра");
+        tap("Выбрать подкатегорию · Учёба · 2");
         tap("■  Микра");
-        await(() -> dao.active() == null, "widget stops chosen subject");
+        await(() -> dao.activeForegrounds().size() == 1 && "Матан".equals(dao.active().subcategoryName),
+                "widget stops only the chosen subject");
+        tap("Выбрать подкатегорию · Учёба · Матан");
+        tap("■  Матан");
+        await(() -> dao.active() == null, "widget stops the remaining subject");
     }
 }

@@ -14,7 +14,8 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
-import app.dayline.core.BreakRules.Activity;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class TimerService extends Service {
     private static final String CHANNEL = "active_timers";
@@ -30,12 +31,12 @@ public final class TimerService extends Service {
     private static boolean starting;
     private Running shown;
 
-    private record Running(long id, long start, String type, String label, long countdownUntil, boolean reminderDue) {}
+    record Timer(long id, long start, String type, String label) {}
+    private record Running(List<Timer> timers, long countdownUntil, boolean reminderDue) {}
 
-    static void update(Context context, Activity active, String label, Breaks.Status status) {
+    static void update(Context context, List<Timer> timers, Breaks.Status status) {
         MAIN.post(() -> {
-            desired = active == null ? null : new Running(active.id(), active.start(), active.type(), label,
-                    status.countdownUntil(), status.requestId() > 0);
+            desired = timers.isEmpty() ? null : new Running(timers, status.countdownUntil(), status.requestId() > 0);
             reconcile(context);
         });
     }
@@ -57,9 +58,9 @@ public final class TimerService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
-        NotificationChannel channel = new NotificationChannel(CHANNEL, "Работающий таймер",
+        NotificationChannel channel = new NotificationChannel(CHANNEL, "Работающие таймеры",
                 NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Текущее занятие и время до перерыва или с начала занятия");
+        channel.setDescription("Текущие занятия и время до общего перерыва");
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
     }
 
@@ -77,7 +78,8 @@ public final class TimerService extends Service {
     }
 
     private void show(Running current) {
-        Intent main = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent main = new Intent(this, MainActivity.class).setAction(MainActivity.SHOW_TIMERS)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent open = PendingIntent.getActivity(this, 0, main, PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder notification = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_timer)
@@ -91,18 +93,31 @@ public final class TimerService extends Service {
         if (current == null) {
             notification.setContentTitle("Идёт учёт").setShowWhen(false);
         } else {
-            Intent stop = new Intent(this, TimerService.class).setAction(STOP)
-                    .setData(Uri.parse("dayline://timer/" + current.id()))
-                    .putExtra(ENTRY, current.id()).putExtra(TYPE, current.type());
-            PendingIntent stopAction = PendingIntent.getService(this, NOTICE_ID, stop, PendingIntent.FLAG_IMMUTABLE);
-            notification.setContentTitle(current.label()).setShowWhen(true).setUsesChronometer(true)
-                    .addAction(new Notification.Action.Builder(null, "Стоп", stopAction).build());
-            if (current.countdownUntil() > 0) {
-                notification.setContentText("До перерыва")
-                        .setWhen(current.countdownUntil()).setChronometerCountDown(true);
+            List<Timer> timers = current.timers();
+            if (timers.size() == 1) {
+                Timer timer = timers.get(0);
+                Intent stop = new Intent(this, TimerService.class).setAction(STOP)
+                        .setData(Uri.parse("dayline://timer/" + timer.id()))
+                        .putExtra(ENTRY, timer.id()).putExtra(TYPE, timer.type());
+                PendingIntent stopAction = PendingIntent.getService(this, NOTICE_ID, stop, PendingIntent.FLAG_IMMUTABLE);
+                notification.setContentTitle(timer.label()).setWhen(timer.start()).setUsesChronometer(true)
+                        .addAction(new Notification.Action.Builder(null, "Стоп", stopAction).build())
+                        .setContentText(current.countdownUntil() > 0 ? "До перерыва"
+                                : current.reminderDue() ? "Время сделать перерыв" : "Идёт учёт");
             } else {
-                notification.setContentText(current.reminderDue() ? "Время сделать перерыв" : "Идёт учёт")
-                        .setWhen(current.start());
+                var labels = new ArrayList<String>();
+                for (Timer timer : timers) labels.add(timer.label());
+                notification.setContentTitle("Активные таймеры · " + timers.size())
+                        .setContentText(String.join(", ", labels))
+                        .setStyle(new Notification.BigTextStyle().bigText(String.join("\n", labels)))
+                        .setShowWhen(false)
+                        .addAction(new Notification.Action.Builder(null, "Открыть таймеры", open).build());
+                if (current.countdownUntil() > 0) notification.setSubText("До общего перерыва");
+                else if (current.reminderDue()) notification.setSubText("Время сделать перерыв");
+            }
+            if (current.countdownUntil() > 0) {
+                notification.setShowWhen(true).setUsesChronometer(true)
+                        .setWhen(current.countdownUntil()).setChronometerCountDown(true);
             }
         }
         if (Build.VERSION.SDK_INT >= 34) {

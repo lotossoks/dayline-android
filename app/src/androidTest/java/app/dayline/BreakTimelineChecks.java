@@ -15,68 +15,66 @@ public final class BreakTimelineChecks {
     private int timeline(Context context) {
         String name = "break-timeline-test.db";
         context.deleteDatabase(name);
+        long due = START + 90 * MINUTE;
+        long subject;
+        long studyId;
         try {
-            long resumedAt = START + 100 * MINUTE;
-            long lastSwitch;
-            long requestId;
+            Journal initial = Journal.open(context, name);
+            try {
+                JournalDao dao = initial.dao();
+                subject = dao.subcategories("study").get(0).id;
+                check(dao.category("work").remindBreak && !dao.category("move").remindBreak,
+                        "fresh work is opted in and movement is opted out");
+                check(dao.switchTo("move", 0, START - 10 * MINUTE), "start opted-out movement");
+                check(dao.switchTo("work", 0, START), "start first eligible timer");
+                long work = dao.activeSubject("work", null).id;
+                check(dao.switchSubject("study", subject, 0, -1, START + 20 * MINUTE), "start overlapping study");
+                studyId = dao.activeSubject("study", subject).id;
+                check(dao.switchTo("work", work, START + 40 * MINUTE), "stop just the first timer");
+                // All writes above occur before the first evaluation, as with rapidly queued taps.
+                check(status(initial, START + 40 * MINUTE).countdownUntil() == due,
+                        "remaining study inherits the original work deadline");
+                dao.saveClosed(0, "work", START - 10 * MINUTE, START + 60 * MINUTE, "manual overlap");
+                check(dao.deleteClosed(work), "delete the original closed work record");
+                check(status(initial, due - 1).countdownUntil() == due, "manual edits cannot move the deadline");
+            } finally { initial.close(); }
             Journal journal = Journal.open(context, name);
             try {
                 JournalDao dao = journal.dao();
-                check(dao.category("work").remindBreak && !dao.category("move").remindBreak,
-                        "fresh work is opted in and movement is opted out");
+                check(status(journal, due - 1).requestId() == 0, "no early reminder after process restart");
+                long request = status(journal, due).requestId();
+                check(request > 0, "late receiver opens the original request at the boundary");
+                long restSubject = dao.saveSubcategory("break", 0, "Прогулка");
+                check(!take(journal, request, Long.MAX_VALUE, due), "an invalid selection leaves the request actionable");
+                check(dao.switchSubject("break", restSubject, 0, -1, due), "rest already running in parallel");
+                long rest = dao.activeSubject("break", restSubject).id;
+                check(take(journal, request, restSubject, due), "acknowledge the selected running rest");
+                check(dao.activeSubject("break", restSubject).id == rest && dao.activeSubject("study", subject).id == studyId,
+                        "taking a running rest preserves its start and the overlapping study");
+                check(status(journal, due + MINUTE).requestId() == 0 && !take(journal, request, restSubject, due + MINUTE),
+                        "taking the break consumes the request exactly once");
+                check(dao.switchTo("study", studyId, due + 2 * MINUTE), "stop last eligible timer");
+                check(status(journal, due + 3 * MINUTE).countdownUntil() == 0, "opted-out timers have no countdown");
+                long restart = due + 5 * MINUTE;
+                check(dao.switchTo("work", 0, restart), "restart after a gap");
+                long nextDue = restart + 90 * MINUTE;
+                check(status(journal, restart).countdownUntil() == nextDue, "a new series receives a full interval");
+                check(dao.switchTo("break", rest, restart + MINUTE), "stop the rest only");
+                long fresh = status(journal, nextDue).requestId();
+                check(fresh > request && take(journal, fresh, restSubject, nextDue), "start a new rest from the next reminder");
+                check(dao.activeSubject("break", restSubject).id != rest && dao.activeSubject("work", null) != null,
+                        "a new rest starts without closing work");
+                check(dao.archiveCategory("work", nextDue + MINUTE), "archive a running eligible category");
 
-                Entry imported = new Entry();
-                imported.type = "work";
-                imported.startTs = START - 240 * MINUTE;
-                imported.endTs = START - 30 * MINUTE;
-                dao.insertEvent(imported);
-                start(dao, "work", START);
-                check(status(journal, START).countdownUntil() == START + 90 * MINUTE,
-                        "closed history cannot consume the new allowance");
-                stop(dao, START + 89 * MINUTE);
-                check(status(journal, START + 93 * MINUTE).countdownUntil() == 0, "idle has no countdown");
-
-                start(dao, "work", resumedAt);
-                long due = resumedAt + 90 * MINUTE;
-                check(status(journal, resumedAt).countdownUntil() == due, "resumed work starts a full interval");
-                check(status(journal, due - 1).requestId() == 0, "no reminder one millisecond before due");
-                Breaks.Status reminder = status(journal, due);
-                requestId = reminder.requestId();
-                check(requestId > 0 && reminder.countdownUntil() == 0, "reminder is due at the boundary");
-                check(reminder.entryId() == dao.active().id, "the reminder leaves the original entry running");
-
-                switchTo(dao, "move", due);
-                long late = due + 130 * MINUTE;
-                Breaks.Status disabled = status(journal, late);
-                check(disabled.requestId() == 0 && disabled.countdownUntil() == 0,
-                        "an opted-out category can run beyond the threshold");
                 Category move = dao.category("move");
                 move.remindBreak = true;
                 dao.saveCategory(move);
-                check(status(journal, late).requestId() > requestId, "enabling the running category uses its own start");
+                check(status(journal, nextDue + MINUTE).requestId() > fresh,
+                        "enabling a running category uses the start of its recorded interval");
                 move.remindBreak = false;
                 dao.saveCategory(move);
-                check(status(journal, late).requestId() == 0, "disabling it withdraws the due request");
-
-                lastSwitch = late + MINUTE;
-                switchTo(dao, "work", lastSwitch);
-                Breaks.Status fresh = status(journal, lastSwitch);
-                check(fresh.requestId() == 0 && fresh.countdownUntil() == lastSwitch + 90 * MINUTE,
-                        "a direct switch has no prompt and computes the next threshold");
-            } finally {
-                journal.close();
-            }
-            Journal reopened = Journal.open(context, name);
-            try {
-                check(status(reopened, lastSwitch + 45 * MINUTE).countdownUntil() == lastSwitch + 90 * MINUTE,
-                        "reopening the journal retains the original deadline");
-                Breaks.Status due = status(reopened, lastSwitch + 90 * MINUTE);
-                check(due.requestId() > requestId, "late receiver delivers a new request for this entry");
-                switchTo(reopened.dao(), "sleep", lastSwitch + 91 * MINUTE);
-                check(status(reopened, lastSwitch + 250 * MINUTE).requestId() == 0, "sleep is opted out by default");
-            } finally {
-                reopened.close();
-            }
+                check(status(journal, nextDue + MINUTE).requestId() == 0, "opting out withdraws the reminder");
+            } finally { journal.close(); }
             return checks;
         } finally {
             context.deleteDatabase(name);
@@ -87,16 +85,8 @@ public final class BreakTimelineChecks {
         return journal.runInTransaction(() -> Breaks.evaluate(journal, 90, now, ZoneOffset.UTC).status());
     }
 
-    private void start(JournalDao dao, String type, long time) {
-        check(dao.switchTo(type, 0, time), "start " + type + " from idle");
-    }
-
-    private void stop(JournalDao dao, long time) {
-        switchTo(dao, dao.active().type, time);
-    }
-
-    private void switchTo(JournalDao dao, String type, long time) {
-        check(dao.switchTo(type, dao.active().id, time), "switch active timer to " + type);
+    private static boolean take(Journal journal, long request, Long subject, long now) {
+        return journal.runInTransaction(() -> Breaks.startBreak(journal, request, subject, 90, now, ZoneOffset.UTC));
     }
 
     private void check(boolean condition, String detail) {

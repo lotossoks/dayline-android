@@ -76,9 +76,15 @@ final class CompactWidgetChecks {
                 return work != null && rest != null && work.getCurrentTextColor() != rest.getCurrentTextColor();
             }), "active button is visually distinct");
             tap(firstView, "Запустить Отдых");
-            await(() -> dao.active() != null && "break".equals(dao.active().type), "tap switches exact category");
+            await(() -> dao.activeOfType("work") != null && dao.activeOfType("break") != null,
+                    "compact widget starts two categories independently");
+            await(() -> main(() -> find(firstView, "Остановить Работа") != null
+                    && find(firstView, "Остановить Отдых") != null), "both active buttons show their stop action");
             tap(firstView, "Остановить Отдых");
-            await(() -> dao.active() == null, "tap stops exact category");
+            await(() -> dao.activeOfType("break") == null && dao.activeOfType("work") != null,
+                    "stopping rest leaves work running");
+            tap(firstView, "Остановить Работа");
+            await(() -> dao.active() == null, "tap stops the last category");
         } finally {
             main(() -> { host.stopListening(); host.deleteHost(); return null; });
         }
