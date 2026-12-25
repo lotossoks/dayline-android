@@ -273,7 +273,7 @@ final class JournalSmoke {
         tap("Сегодня");
         tapReachable("Завершить отметку · В офисе");
         await(() -> dao.entry(office).endTs != null && dao.active().id == work, "closing background keeps work running");
-        tap("Остановить Работа");
+        tapReachable("Остановить Работа");
         await(() -> dao.entry(work).endTs != null && dao.activeBackgrounds().isEmpty(), "overlap recorded separately");
         tap("Статистика");
         tap("Неделя");

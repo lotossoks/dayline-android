@@ -64,11 +64,19 @@ public final class SettingsActivity extends JournalActivity {
                 chooseCalendar();
                 return;
             }
-            SyncWork.retryNow(this, SyncWork.Kind.CALENDAR);
-            message("Поставили в очередь повторную запись в календарь");
+            background(() -> CalendarExport.retryAll(this), result -> {
+                message(result);
+                load();
+            });
+        });
+        SettingsRows.link(calendar, "Сверка календаря", "Найти пропуски и восстановить выбранные записи", null, () -> {
+            if (!CalendarExport.permitted(this) || !SyncWork.prefs(this).contains("calendarId")) chooseCalendar();
+            else startActivity(new Intent(this, CalendarReviewActivity.class));
         });
 
         LinearLayout data = SettingsRows.section(body, "Данные");
+        SettingsRows.link(data, "Диагностика", "Запись действий и выгрузка отчёта", null,
+                () -> startActivity(new Intent(this, DiagnosticsActivity.class)));
         SettingsRows.link(data, "Резервная копия", null, null, () -> startActivity(new Intent(this, BackupActivity.class)));
     }
 
@@ -133,6 +141,7 @@ public final class SettingsActivity extends JournalActivity {
                 CalendarExport.Target choice = rows.get(index);
                 SyncWork.prefs(this).edit().putLong("calendarId", choice.id).putString("calendarAccount", choice.account)
                         .putString("calendarName", choice.toString()).remove("status_CALENDAR").apply();
+                Diagnostics.record(this, Diagnostics.CALENDAR_SELECT);
                 SyncWork.calendar(this); load();
             }).show();
         });
@@ -142,9 +151,12 @@ public final class SettingsActivity extends JournalActivity {
         super.onRequestPermissionsResult(code, permissions, results);
         if (code != CALENDAR_PERMISSION) return;
         if (CalendarExport.permitted(this)) chooseCalendar();
-        else new AlertDialog.Builder(this).setTitle("Доступ к календарю выключен")
+        else {
+            Diagnostics.record(this, Diagnostics.CALENDAR_DENIED);
+            new AlertDialog.Builder(this).setTitle("Доступ к календарю выключен")
                 .setMessage("Журнал работает на телефоне. Для синхронизации разрешите Dayline доступ к календарю.")
                 .setPositiveButton("Открыть настройки", (d,w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         android.net.Uri.parse("package:" + getPackageName())))).setNegativeButton("Позже", null).show();
+        }
     }
 }

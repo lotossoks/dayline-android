@@ -25,11 +25,84 @@ public final class JournalChecks {
         test.upgradeV3(context);
         test.upgradeV4(context);
         test.switches(context);
+        test.quickRestart(context);
         test.backgroundsAndArchive(context);
         test.foregroundCommands(context);
         test.manualAndSubjects(context);
         test.calendarColorWindow(context);
         return test.checks;
+    }
+
+    private void quickRestart(Context context) {
+        String name = "quick-restart-test.db";
+        context.deleteDatabase(name);
+        Journal journal = Journal.open(context, name);
+        try {
+            JournalDao dao = journal.dao();
+            long t = MORNING;
+            dao.switchTo("work", 0, t);
+            long work = dao.active().id;
+            dao.comment(work, "Первая");
+            dao.switchTo("work", work, t + 10_000);
+            dao.bindCalendar(work, 24, "test");
+            Entry sent = dao.entry(work);
+            dao.acknowledgeExport(sent, 37);
+            dao.switchTo("work", 0, t + 69_999);
+            long again = dao.active().id;
+            check(again != work && !dao.switchTo("work", work, t + 70_000), "old stop cannot stop a restart");
+            dao.comment(again, "Вторая");
+            dao.switchTimer("work", null, false, again, -1, t + 120_000, new JournalDao.CalendarSelection(24, "test"));
+            Entry combined = dao.entry(work);
+            check(combined.startTs == t && combined.endTs == t + 120_000 && dao.entry(again) == null
+                    && "Первая\nВторая".equals(combined.comment), "59.999 s gap included, both notes retained");
+            dao.acknowledgeExport(sent, 37);
+            check(dao.pendingCalendar().size() == 1 && dao.pendingCalendar().get(0).id == work
+                    && combined.calendarEventId == 37 && combined.calendarTarget == 24 && dao.removals().isEmpty(),
+                    "an earlier calendar acknowledgement cannot drop the merged edit");
+            dao.switchTo("work", 0, t + 180_000);
+            long fresh = dao.active().id;
+            dao.switchTo("work", fresh, t + 181_000);
+            check(dao.entry(fresh) != null && dao.entry(work).endTs == t + 120_000, "one minute stays separate");
+            dao.saveClosed(fresh, "work", t + 180_000, t + 181_001, null);
+            dao.switchTo("work", 0, t + 182_000);
+            dao.switchTo("work", dao.active().id, t + 183_000);
+            check(dao.entry(fresh).endTs == t + 181_001, "manual time correction stays separate");
+            dao.switchTo("move", 0, t);
+            long move = dao.active().id;
+            dao.switchTo("move", move, t + 10_000);
+            dao.bindCalendar(move, 9, "first");
+            dao.acknowledgeExport(dao.entry(move), 38);
+            dao.switchTo("move", 0, t + 10_100);
+            long next = dao.active().id;
+            dao.switchTimer("move", null, false, next, -1, t + 15_000, new JournalDao.CalendarSelection(9, "second"));
+            check(dao.entry(move).endTs == t + 10_000 && dao.entry(next).calendarPending == 1,
+                    "an account change keeps the second timer out of the previous calendar");
+            long manual = dao.saveClosed(0, "sleep", t + 100, t + 200, null);
+            dao.switchTo("sleep", 0, t + 201);
+            dao.switchTo("sleep", dao.active().id, t + 300);
+            check(dao.entry(manual).endTs == t + 200, "manual record is not an earlier timer");
+
+            long math = dao.subcategories("study").get(2).id, micro = dao.subcategories("study").get(1).id;
+            dao.switchSubject("study", math, 0, -1, t + 500);
+            long first = dao.active().id;
+            dao.switchTo("study", first, t + 600);
+            dao.switchSubject("study", micro, 0, -1, t + 610);
+            long other = dao.active().id;
+            dao.switchSubject("study", math, 0, -1, t + 620);
+            dao.switchSubject("study", math, dao.active().id, -1, t + 800);
+            check(dao.entry(first).endTs == t + 800 && dao.active().id == other, "parallel subject stays active");
+            dao.switchTo("study", other, t + 900);
+            check(dao.entry(other).startTs == t + 610 && dao.entry(other).endTs == t + 900, "different subject stays separate");
+            dao.toggleBackground("office", 0, t);
+            long office = dao.activeOfType("office").id;
+            dao.toggleBackground("office", office, t + 1);
+            dao.toggleBackground("office", 0, t + 1);
+            dao.toggleBackground("office", dao.activeOfType("office").id, t + 4);
+            check(dao.entry(office).endTs == t + 4 && dao.activeBackgrounds().isEmpty(), "immediate background restart");
+        } finally {
+            journal.close();
+            context.deleteDatabase(name);
+        }
     }
 
     private void calendarColorWindow(Context context) {

@@ -18,19 +18,21 @@ public final class SyncWork extends Worker {
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("exports", Context.MODE_PRIVATE); }
     static void calendar(Context c) {
         Context app = c.getApplicationContext();
-        queue(app, Kind.CALENDAR);
         if (CalendarExport.permitted(app) && prefs(app).contains("calendarId")) {
-            LOCAL_WRITES.execute(() -> {
-                try { CalendarExport.drain(app); }
-                catch (Exception error) { /* The persistent worker handles retry and status. */ }
-            });
+            LOCAL_WRITES.execute(() -> CalendarExport.drain(app));
         }
+        queue(app, Kind.CALENDAR);
     }
 
-    static void retryNow(Context c, Kind kind) {
-        OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(SyncWork.class)
-                .setInputData(input(kind)).build();
-        WorkManager.getInstance(c).enqueueUniqueWork("manual-" + kind, ExistingWorkPolicy.REPLACE, work);
+    static void retryLater(Context c) {
+        try {
+            OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(SyncWork.class)
+                    .setInputData(input(Kind.CALENDAR)).setInitialDelay(30, TimeUnit.SECONDS).build();
+            WorkManager.getInstance(c).enqueueUniqueWork(Kind.CALENDAR.name(), ExistingWorkPolicy.KEEP, work);
+        } catch (RuntimeException error) {
+            // Periodic recovery still owns the queue. Do not report a committed provider write as failed.
+            Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
+        }
     }
 
     private static Data input(Kind kind) {
@@ -41,7 +43,8 @@ public final class SyncWork extends Worker {
         OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SyncWork.class)
                 .setInputData(input(kind))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
-        WorkManager.getInstance(c).enqueueUniqueWork(kind.name(), ExistingWorkPolicy.APPEND_OR_REPLACE, request);
+        // Room owns pending edits. Never chain new work behind a sleeping palette retry.
+        WorkManager.getInstance(c).enqueueUniqueWork(kind.name(), ExistingWorkPolicy.REPLACE, request);
     }
 
     static void recover(Context c) {
@@ -55,12 +58,9 @@ public final class SyncWork extends Worker {
         // An existing periodic worker may have hours left before its next run after an upgrade.
         LOCAL_WRITES.execute(() -> {
             try {
-                if (!CalendarExport.permitted(c) || Journal.get(c).dao().pendingCalendarColors().isEmpty()) return;
-                OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(SyncWork.class)
-                        .setInputData(input(Kind.CALENDAR)).build();
-                manager.enqueueUniqueWork("pending-calendar-colors", ExistingWorkPolicy.KEEP, repair);
+                if (Journal.get(c).dao().hasCalendarWork()) calendar(c);
             } catch (RuntimeException error) {
-                android.util.Log.w("Dayline", "Periodic calendar recovery will retry", error);
+                Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
             }
         });
     }
@@ -68,21 +68,7 @@ public final class SyncWork extends Worker {
     @NonNull @Override public Result doWork() {
         Context c = getApplicationContext();
         if (!"CALENDAR".equals(getInputData().getString("kind"))) return Result.success();
-        String statusKey = "status_CALENDAR";
-        try {
-            if (!CalendarExport.drain(c)) {
-                prefs(c).edit().putString(statusKey, "События записаны. Ждём палитру календаря и повторим окраску.").apply();
-                return Result.retry();
-            }
-            prefs(c).edit().remove(statusKey).apply();
-            return Result.success();
-        } catch (NeedsSetup e) {
-            prefs(c).edit().putString(statusKey, e.getMessage()).apply();
-            return Result.success(); // permission, account or destination changes explicitly re-enqueue
-        } catch (Exception e) {
-            prefs(c).edit().putString(statusKey, "Сохранено на телефоне. Повторим синхронизацию.").apply();
-            return Result.retry();
-        }
+        return CalendarExport.drain(c) ? Result.success() : Result.retry();
     }
 
     static final class NeedsSetup extends Exception {

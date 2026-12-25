@@ -15,6 +15,7 @@ public final class Entry {
     @NonNull public String type = "";
     @ColumnInfo(name = "start_ts") public long startTs;
     @ColumnInfo(name = "end_ts") public Long endTs;
+    @ColumnInfo(name = "timer_closed", defaultValue = "0") public boolean timerClosed;
     public String comment;
     @ColumnInfo(name = "subcategory_id") public Long subcategoryId;
     @ColumnInfo(name = "subcategory_name") public String subcategoryName;

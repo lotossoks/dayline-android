@@ -13,6 +13,7 @@ public final class DaylineInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             int checks = JournalChecks.run(getTargetContext());
+            int diagnostics = DiagnosticsChecks.run(getTargetContext());
             int feedChecks = JournalFeedChecks.run(getTargetContext());
             int breakChecks = BreakTimelineChecks.run(getTargetContext());
             int backups = BackupChecks.run(getTargetContext());
@@ -32,7 +33,11 @@ public final class DaylineInstrumentation extends Instrumentation {
                 else smoke.runBackground();
             }
             if ("true".equals(options.getString("subjects"))) new JournalSmoke(this).runSubjects();
+            if ("true".equals(options.getString("diagnostics"))) DiagnosticsChecks.runUi(this);
+            if ("true".equals(options.getString("timeline"))) TimelineChecks.run(this);
             result.putString("stream", "PASS: " + checks + " journal checks, " + feedChecks + " feed checks, " + breakChecks + " break timeline checks, " + backups + " backup checks. Slider=" + options.getString("slider", "false")
+                    + " Diagnostics=" + diagnostics + " DiagnosticsUI=" + options.getString("diagnostics", "false")
+                    + " TimelineUI=" + options.getString("timeline", "false")
                     + " Compact=" + options.getString("compact", "false")
                     + " Calendar=" + options.getString("calendar", "false")
                     + " Background=" + options.getString("background", "false")

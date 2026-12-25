@@ -194,6 +194,8 @@ public abstract class JournalDao extends BreakSeriesDao {
             UPDATE event SET calendar_color_pending=CASE WHEN type=:type THEN calendar_color_pending
                     WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL
                     THEN (SELECT color FROM category WHERE type=:type) ELSE NULL END,
+                timer_closed=CASE WHEN type=:type AND subcategory_id IS :subject AND start_ts=:start AND end_ts=:end
+                    THEN timer_closed ELSE 0 END,
                 type=:type, subcategory_id=:subject, subcategory_name=:name, start_ts=:start, end_ts=:end, comment=:comment,
                 calendar_pending=CASE WHEN calendar_target IS NOT NULL OR calendar_event_id IS NOT NULL
                     THEN 1 ELSE calendar_pending END
@@ -266,20 +268,57 @@ public abstract class JournalDao extends BreakSeriesDao {
         return removeClosed(id) == 1;
     }
 
-    @Query("UPDATE event SET end_ts = :now, calendar_pending = 1 WHERE id = :id")
-    abstract void closeEvent(long id, long now);
+    @Query("""
+            SELECT * FROM event WHERE type=:type AND subcategory_id IS :subject AND timer_closed=1
+                AND end_ts > :start - 60000 AND end_ts <= :start
+            ORDER BY end_ts DESC, id DESC LIMIT 1
+            """)
+    abstract Entry previousTimer(String type, Long subject, long start);
+
+    @Query("UPDATE event SET end_ts=:end, comment=:note, calendar_pending=1, timer_closed=1 WHERE id=:id")
+    abstract void finishTimer(long id, long end, String note);
+
+    record CalendarSelection(long id, String account) {
+        boolean matches(Entry entry) {
+            return entry.calendarTarget != null && id == entry.calendarTarget && account.equals(entry.calendarAccount);
+        }
+    }
+
+    // Called inside the stop transaction. Keep live IDs distinct so a stale notification
+    // can never stop a new run. Only the earlier event may have reached the provider.
+    private void stopTimer(Entry current, long now, CalendarSelection selected) {
+        long end = Math.max(current.startTs, now);
+        Entry previous = previousTimer(current.type, current.subcategoryId, current.startTs);
+        if (previous == null || current.calendarTarget != null || current.calendarEventId != null
+                || ((previous.calendarTarget != null || previous.calendarEventId != null)
+                    && (selected == null || !selected.matches(previous)))) {
+            finishTimer(current.id, end, current.comment);
+            return;
+        }
+        String note = previous.comment;
+        if (note == null || note.trim().isEmpty()) note = current.comment;
+        else if (current.comment != null && !current.comment.trim().isEmpty() && !note.equals(current.comment))
+            note += "\n" + current.comment;
+        finishTimer(previous.id, end, note);
+        finishTimer(current.id, end, current.comment);
+        deleteClosed(current.id);
+    }
 
     @Query("SELECT * FROM event WHERE type=:type AND end_ts IS NULL ORDER BY id DESC LIMIT 1")
     abstract Entry activeOfType(String type);
 
-    @Transaction
     public boolean toggleBackground(String type, long expectedId, long now) {
+        return toggleBackground(type, expectedId, now, null);
+    }
+
+    @Transaction
+    boolean toggleBackground(String type, long expectedId, long now, CalendarSelection selected) {
         Category target = category(type);
         if (target == null || target.archived || !target.background) return false;
         Entry current = activeOfType(type);
         if (expectedId != (current == null ? 0 : current.id)) return false;
         if (current != null) {
-            closeEvent(current.id, Math.max(current.startTs, now));
+            stopTimer(current, now, selected);
         } else {
             Entry next = new Entry();
             next.type = type;
@@ -290,25 +329,23 @@ public abstract class JournalDao extends BreakSeriesDao {
     }
 
     /** Zero starts a plain category timer. A positive ID stops that exact open entry in the category. */
-    @Transaction
     public boolean switchTo(String type, long expectedId, long now) {
-        return switchTimer(type, null, false, expectedId, now);
+        return switchTo(type, expectedId, -1, now);
     }
 
     /** The revision also rejects stale idle commands after a complete start/stop cycle. */
-    @Transaction
     public boolean switchTo(String type, long expectedId, long expectedRevision, long now) {
-        if (expectedRevision != -1 && foregroundRevision() != expectedRevision) return false;
-        return switchTimer(type, null, false, expectedId, now);
+        return switchTimer(type, null, false, expectedId, expectedRevision, now, null);
+    }
+
+    public boolean switchSubject(String type, Long subcategoryId, long expectedId, long expectedRevision, long now) {
+        return switchTimer(type, subcategoryId, true, expectedId, expectedRevision, now, null);
     }
 
     @Transaction
-    public boolean switchSubject(String type, Long subcategoryId, long expectedId, long expectedRevision, long now) {
+    boolean switchTimer(String type, Long subcategoryId, boolean pickSubject, long expectedId,
+                        long expectedRevision, long now, CalendarSelection selected) {
         if (expectedRevision != -1 && foregroundRevision() != expectedRevision) return false;
-        return switchTimer(type, subcategoryId, true, expectedId, now);
-    }
-
-    private boolean switchTimer(String type, Long subcategoryId, boolean pickSubject, long expectedId, long now) {
         Category target = category(type);
         if (target == null || target.archived || target.background || expectedId < 0) return false;
 
@@ -316,7 +353,7 @@ public abstract class JournalDao extends BreakSeriesDao {
             Entry current = entry(expectedId);
             if (current == null || current.endTs != null || !current.type.equals(type)) return false;
             if (pickSubject && !java.util.Objects.equals(current.subcategoryId, subcategoryId)) return false;
-            closeEvent(current.id, Math.max(current.startTs, now));
+            stopTimer(current, now, selected);
             syncBreakSeries();
             return true;
         }
@@ -340,6 +377,22 @@ public abstract class JournalDao extends BreakSeriesDao {
 
     @Query("SELECT * FROM event WHERE calendar_pending = 1 AND end_ts IS NOT NULL ORDER BY id")
     public abstract List<Entry> pendingCalendar();
+
+    @Query("""
+            SELECT EXISTS(SELECT 1 FROM event WHERE end_ts IS NOT NULL AND
+                (calendar_pending=1 OR (calendar_color_pending IS NOT NULL AND calendar_event_id IS NOT NULL)))
+                OR EXISTS(SELECT 1 FROM calendar_removal)
+            """)
+    abstract boolean hasCalendarWork();
+
+    @Query("""
+            SELECT * FROM event WHERE calendar_target=:target AND calendar_account=:account
+                AND calendar_event_id IS NOT NULL AND end_ts>=:from ORDER BY end_ts DESC,id DESC
+            """)
+    abstract List<Entry> publishedCalendar(long target, String account, long from);
+
+    @Query("UPDATE event SET calendar_event_id=:newId WHERE id=:id AND calendar_event_id=:oldId")
+    abstract void rebindCalendarEvent(long id, long oldId, long newId);
 
     @Query("UPDATE event SET calendar_pending = 0, calendar_event_id = :calendarEventId WHERE id = :id")
     public abstract void calendarDone(long id, long calendarEventId);

@@ -214,9 +214,9 @@ public final class MainActivity extends Activity {
         dateHeading = label(this, "");
         add(heading, dateHeading, 2);
         weight(brand, heading);
-        TextView manual = button(this, "Добавить запись", true, () -> editEntry(0));
-        manual.setContentDescription("Добавить запись");
-        brand.addView(manual);
+        TextView timeline = button(this, "Таймлайн", true, () -> startActivity(new Intent(this, TimelineActivity.class)));
+        timeline.setContentDescription("Таймлайн");
+        brand.addView(timeline);
         add(root, brand, 0);
 
         journal = new ListView(this);
@@ -378,6 +378,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showFeedDay(LocalDate day) {
+        Diagnostics.record(this, day == null ? Diagnostics.FEED_RECENT : Diagnostics.FEED_ARCHIVE);
         archiveDay = day;
         scrollToFeed = true;
         refresh();
@@ -466,8 +467,12 @@ public final class MainActivity extends Activity {
                 JOURNAL_WORK.execute(() -> {
                     try {
                         boolean changed = Journal.get(c).dao().toggleBackground(category.type, session == null ? 0 : session.id,
-                                System.currentTimeMillis());
-                        if (changed) Tracker.afterHistoryChange(c);
+                                System.currentTimeMillis(), Tracker.calendarSelection(c));
+                        if (changed) {
+                            Tracker.afterHistoryChange(c);
+                            Diagnostics.record(c, session == null ? Diagnostics.BACKGROUND_START : Diagnostics.BACKGROUND_STOP);
+                            if (session != null) Tracker.recordMerge(c, session.id);
+                        }
                     } catch (RuntimeException error) {
                         Log.w(TAG, "Updating background interval", error);
                         main.post(() -> { if (resumed) toast("Не удалось изменить фоновую отметку"); });

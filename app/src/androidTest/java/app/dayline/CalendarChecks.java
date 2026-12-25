@@ -102,9 +102,24 @@ final class CalendarChecks {
                 // Cloud sync stripped the marker and a calendar user moved and recolored the event.
                 ContentValues strip = new ContentValues();
                 strip.putNull(Events.CUSTOM_APP_URI);
+                strip.put(Events.TITLE, "Заголовок из Google");
+                strip.put(Events.DESCRIPTION, "Описание из Google");
                 strip.put(Events.DTSTART, now - 9000);
                 strip.put(Events.DTEND, now - 3000);
                 strip.put(Events.EVENT_COLOR_KEY, "8");
+                r.update(uri, strip, null, null);
+                int count = liveEvents(r, SyncWork.prefs(c).getLong("calendarId", -1));
+                CalendarExport.retryEntry(c, item);
+                CalendarExport.retryEntry(c, item);
+                try (Cursor row = r.query(uri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART,
+                        Events.DTEND, Events.CUSTOM_APP_URI}, null, null, null)) {
+                    if (!row.moveToFirst() || !"Заголовок из Google".equals(row.getString(0))
+                            || !"Описание из Google".equals(row.getString(1)) || row.getLong(2) != now - 9000
+                            || row.getLong(3) != now - 3000 || row.isNull(4) || dao.entry(item).calendarEventId != remote
+                            || liveEvents(r, SyncWork.prefs(c).getLong("calendarId", -1)) != count)
+                        throw new AssertionError("Single-entry retry must touch metadata only");
+                }
+                assertGoogleColor(r, uri, 8);
                 r.update(uri, strip, null, null);
                 dao.saveClosed(item, "study", subject.id, now - 5000, now + 1000, "Правка");
                 CalendarExport.drain(c);
@@ -138,11 +153,158 @@ final class CalendarChecks {
                         throw new AssertionError("Archiving a category changed a published Calendar event");
                 }
                 if (!dao.removals().isEmpty()) throw new AssertionError("Deletion still pending");
+                verifyFailureIsolation(c);
+                verifyReviewAndRetry(c);
+                verifyMergedTimer(c);
                 verifyColorChanges(c);
                 verifyDeferredColors(c);
+                verifyStartupRecovery(c);
             } catch (Exception error) { throw new AssertionError(error); }
         });
     }
+
+    private static void verifyStartupRecovery(Context c) {
+        JournalDao dao = Journal.get(c).dao();
+        long now = System.currentTimeMillis() - 60_000;
+        long id = dao.saveClosed(0, "work", now - 1000, now, "Ожидает отправки");
+        SyncWork.retryLater(c);
+        SyncWork.recover(c);
+        long until = android.os.SystemClock.elapsedRealtime() + 10_000;
+        while (dao.entry(id).calendarPending == 1 && android.os.SystemClock.elapsedRealtime() < until)
+            android.os.SystemClock.sleep(50);
+        if (dao.entry(id).calendarEventId == null)
+            throw new AssertionError("Startup left a normal write behind delayed work");
+        dao.deleteClosed(id);
+        CalendarExport.drain(c);
+    }
+
+    private static void verifyFailureIsolation(Context c) {
+        JournalDao dao = Journal.get(c).dao();
+        long calendar = SyncWork.prefs(c).getLong("calendarId", -1);
+        int before = liveEvents(c.getContentResolver(), calendar);
+        long now = System.currentTimeMillis() - 60_000;
+        var db = Journal.get(c).getOpenHelper().getWritableDatabase();
+        synchronized (CalendarExport.class) {
+            long first = dao.saveClosed(0, "work", now - 5000, now, "Сбой подтверждения");
+            long second = dao.saveClosed(0, "work", now - 2000, now, "Следующее событие");
+            // Fail only the acknowledgement after the first insert. A retry must reuse its marker.
+            db.execSQL("CREATE TRIGGER reject_calendar_ack BEFORE UPDATE OF calendar_event_id ON event "
+                    + "WHEN OLD.id=" + first + " BEGIN SELECT RAISE(ABORT,'test failure'); END");
+            try {
+                if (CalendarExport.drain(c) || dao.entry(first).calendarPending != 1
+                        || dao.entry(second).calendarEventId == null || dao.entry(second).calendarPending != 0)
+                    throw new AssertionError("One failed acknowledgement blocked a later event or lost retry");
+            } finally {
+                db.execSQL("DROP TRIGGER reject_calendar_ack");
+            }
+            CalendarExport.retryAll(c);
+            if (dao.entry(first).calendarPending != 0 || liveEvents(c.getContentResolver(), calendar) != before + 2)
+                throw new AssertionError("Manual retry did not reuse the unacknowledged event");
+            dao.deleteClosed(first);
+            dao.deleteClosed(second);
+            CalendarExport.drain(c);
+        }
+    }
+
+    private static void verifyReviewAndRetry(Context c) throws Exception {
+        JournalDao dao = Journal.get(c).dao();
+        ContentResolver r = c.getContentResolver();
+        SharedPreferences prefs = SyncWork.prefs(c);
+        long primary = prefs.getLong("calendarId", -1);
+        String account = prefs.getString("calendarAccount", "");
+        long now = System.currentTimeMillis() - 60_000;
+        long old = now - 10 * 86_400_000L;
+        Entry imported = new Entry();
+        imported.type = "work";
+        imported.startTs = now - 3000;
+        imported.endTs = now;
+        long local = dao.insertEvent(imported);
+        long conflict = dao.saveClosed(0, "work", now - 5000, now, "Другая запись");
+        long missing = dao.saveClosed(0, "work", now - 4000, now, "Пропуск");
+        long older = dao.saveClosed(0, "work", old - 4000, old, "Давний пропуск");
+        CalendarExport.drain(c);
+        Uri foreign = ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(conflict).calendarEventId);
+        try {
+            ContentValues unrelated = new ContentValues();
+            unrelated.putNull(Events.CUSTOM_APP_URI);
+            unrelated.putNull(Events.CUSTOM_APP_PACKAGE);
+            unrelated.put(Events.TITLE, "Чужая запись с тем же временем");
+            r.update(foreign, unrelated, null, null);
+            for (long id : new long[]{missing, older})
+                r.delete(ContentUris.withAppendedId(Events.CONTENT_URI, dao.entry(id).calendarEventId), null, null);
+            int before = liveEvents(r, primary);
+            CalendarExport.retryEntry(c, local);
+            CalendarExport.retryEntry(c, conflict);
+            dao.saveClosed(conflict, "work", now - 5000, now, "Исправление");
+            dao.saveClosed(missing, "work", now - 4000, now, "До восстановления");
+            CalendarExport.drain(c);
+            if (liveEvents(r, primary) != before || dao.entry(local).calendarEventId != null
+                    || dao.entry(conflict).calendarPending != 1 || dao.entry(missing).calendarPending != 1)
+                throw new AssertionError("Unexpected automatic restore, export of local history or unsafe update");
+            var week = CalendarExport.review(c, now - 7 * 86_400_000L);
+            var all = CalendarExport.review(c, 0);
+            if (week.missing().size() != 1 || week.missing().get(0).id != missing
+                    || all.missing().size() != 2 || all.conflicts().size() != 1 || all.conflicts().get(0).id != conflict)
+                throw new AssertionError("Review did not distinguish missing, old, local and ambiguous rows");
+            try (Fixture other = new Fixture(c)) {
+                other.select();
+                CalendarExport.retryEntry(c, missing);
+                if (CalendarExport.review(c, 0).checked() != 0 || liveEvents(r, other.id) != 0)
+                    throw new AssertionError("Review or retry redirected to another calendar");
+                try {
+                    CalendarExport.restore(c, all, Collections.singleton(missing));
+                    throw new AssertionError("Stale review redirected to another calendar");
+                } catch (SyncWork.NeedsSetup expected) { /* selection changed */ }
+            } finally {
+                prefs.edit().putLong("calendarId", primary).putString("calendarAccount", account).commit();
+            }
+            CalendarExport.restore(c, all, Collections.singleton(missing));
+            CalendarExport.restore(c, all, Collections.singleton(missing));
+            if (liveEvents(r, primary) != before + 1 || dao.entry(missing).calendarPending != 0
+                    || CalendarExport.review(c, 0).missing().get(0).id != older)
+                throw new AssertionError("Restore must be selective and idempotent");
+            CalendarExport.retryEntry(c, older);
+            CalendarExport.retryEntry(c, older);
+            if (liveEvents(r, primary) != before + 2 || !CalendarExport.review(c, 0).missing().isEmpty())
+                throw new AssertionError("Single-entry restore duplicated or lost the event");
+        } finally {
+            for (long id : new long[]{local, missing, older, conflict}) dao.deleteClosed(id);
+            CalendarExport.drain(c);
+        }
+        try (Cursor row = r.query(foreign, new String[]{Events.TITLE, Events.DELETED}, null, null, null)) {
+            if (!row.moveToFirst() || !"Чужая запись с тем же временем".equals(row.getString(0)) || row.getInt(1) != 0)
+                throw new AssertionError("Unrelated event edited or deleted");
+        }
+        r.delete(foreign, null, null);
+    }
+
+    private static void verifyMergedTimer(Context c) {
+        JournalDao dao = Journal.get(c).dao();
+        long calendar = SyncWork.prefs(c).getLong("calendarId", -1);
+        int before = liveEvents(c.getContentResolver(), calendar);
+        String type = testCategory(dao, "Повтор таймера", 0xff8e24aa).type;
+        long now = System.currentTimeMillis() - 60_000;
+        dao.switchTo(type, 0, now - 180_000);
+        long first = dao.activeOfType(type).id;
+        dao.switchTo(type, first, now - 90_000);
+        CalendarExport.drain(c);
+        long remote = dao.entry(first).calendarEventId;
+        dao.switchTo(type, 0, now - 31_000);
+        long second = dao.activeOfType(type).id;
+        dao.switchTimer(type, null, false, second, -1, now, Tracker.calendarSelection(c));
+        CalendarExport.retryEntry(c, first);
+        CalendarExport.drain(c);
+        Uri event = ContentUris.withAppendedId(Events.CONTENT_URI, remote);
+        try (Cursor row = c.getContentResolver().query(event, new String[]{Events.DTSTART, Events.DTEND}, null, null, null)) {
+            if (dao.entry(second) != null || dao.entry(first).calendarEventId != remote
+                    || liveEvents(c.getContentResolver(), calendar) != before + 1
+                    || !row.moveToFirst() || row.getLong(0) != now - 180_000 || row.getLong(1) != now)
+                throw new AssertionError("Merged timer must extend its earlier provider row");
+        }
+        dao.deleteClosed(first);
+        CalendarExport.drain(c);
+    }
+
     private static void verifyColorChanges(Context c) throws Exception {
         JournalDao dao = Journal.get(c).dao();
         ContentResolver r = c.getContentResolver();
@@ -236,7 +398,9 @@ final class CalendarChecks {
                 secondaryEntries.add(second);
                 long archived = dao.saveClosed(0, grape.type, lastWeek, lastWeek + 2000, "Прошлая неделя");
                 secondaryEntries.add(archived);
-                CalendarExport.drain(c);
+                String status = CalendarExport.retryAll(c);
+                if (!status.contains("телефона") || !status.contains("Google"))
+                    throw new AssertionError("Deferred color hid the result of a manual sync");
                 Entry published = dao.entry(first);
                 if (published.calendarEventId == null || published.calendarPending != 0
                         || !Objects.equals(published.calendarColorPending, grape.color))

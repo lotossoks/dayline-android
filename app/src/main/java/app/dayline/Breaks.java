@@ -77,6 +77,7 @@ public final class Breaks {
         SERIAL.execute(() -> {
             try {
                 if (type != null && entryId > 0) {
+                    Diagnostics.record(app, Diagnostics.NOTIFICATION_STOP);
                     Tracker.switchTo(app, type, entryId, System.currentTimeMillis());
                 }
             } catch (RuntimeException error) {

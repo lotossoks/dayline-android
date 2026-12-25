@@ -201,6 +201,7 @@ public class TimerWidget extends AppWidgetProvider {
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         if (pickSubject) {
             Intent choose = SubcategoryPicker.intent(context, category.type, -1, state.revision)
+                    .putExtra("fromWidget", true)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             views.setOnClickPendingIntent(control, PendingIntent.getActivity(context, id, choose, flags));
             return;
@@ -237,13 +238,17 @@ public class TimerWidget extends AppWidgetProvider {
             long revision = intent.getLongExtra(REVISION, -1);
             if (type == null || activeId < 0 || revision < 0) return;
             enqueue(() -> {
-                if (provider(app, id) != getClass()) return;
+                Diagnostics.record(app, Diagnostics.WIDGET_TAP);
+                if (provider(app, id) != getClass()) {
+                    Diagnostics.record(app, Diagnostics.WIDGET_STALE);
+                    return;
+                }
                 JournalDao dao = Journal.get(app).dao();
                 List<Category> categories = dao.categories();
                 if (selectedTypes(app, id, categories, getClass() == CompactTimerWidget.class).contains(type)
                         && dao.subcategories(type).isEmpty()) {
                     Tracker.switchFromWidget(app, type, activeId, revision, now);
-                }
+                } else Diagnostics.record(app, Diagnostics.WIDGET_STALE);
                 // Also refresh stale taps when a launcher kept an older set of views.
                 render(app, new int[]{id});
             }, goAsync());

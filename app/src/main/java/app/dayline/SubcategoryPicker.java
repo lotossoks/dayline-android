@@ -15,7 +15,7 @@ import static app.dayline.Ui.*;
 public final class SubcategoryPicker extends JournalActivity {
     private String type;
     private long revision, request;
-    private boolean switching;
+    private boolean switching, bodyVisible;
     private record Choices(Category parent, List<Subcategory> items, List<Entry> active, long revision) {}
 
     static Intent intent(Context context, String type, long expected, long revision) {
@@ -46,6 +46,7 @@ public final class SubcategoryPicker extends JournalActivity {
         revision = choices.revision();
         if (choices.parent() == null || choices.parent().archived || choices.parent().background
                 || (request == 0 && ((frame >= 0 && frame != revision) || (expected >= 0 && expected != latest)))) {
+            if (Diagnostics.widgetPicker(this)) Diagnostics.record(this, Diagnostics.WIDGET_STALE);
             message("Таймер уже изменился");
             finish();
             return;
@@ -72,6 +73,7 @@ public final class SubcategoryPicker extends JournalActivity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
         setContentView(scroll);
+        bodyVisible = true;
         int screen = getResources().getDisplayMetrics().widthPixels;
         getWindow().setLayout(Math.min(dp(this, 400), screen - dp(this, 32)), ViewGroup.LayoutParams.WRAP_CONTENT);
     }
@@ -82,9 +84,15 @@ public final class SubcategoryPicker extends JournalActivity {
         add(list, button(this, label, active != null, () -> choose(subjectId, expectedId)), 6);
     }
 
+    @Override public void finish() {
+        if (!switching && !isFinishing() && bodyVisible) Diagnostics.record(this, Diagnostics.SUBJECT_CANCEL);
+        super.finish();
+    }
+
     private void choose(Long id, long expectedId) {
         if (switching) return;
         switching = true;
+        Diagnostics.record(this, Diagnostics.SUBJECT_PICK);
         if (request != 0) {
             Breaks.take(this, request, id, changed -> {
                 if (!changed) message("Напоминание уже изменилось");
