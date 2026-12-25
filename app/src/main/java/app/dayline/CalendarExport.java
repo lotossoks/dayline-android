@@ -13,6 +13,8 @@ import android.provider.CalendarContract.Colors;
 import android.provider.CalendarContract.Events;
 import java.io.IOException;
 import java.util.*;
+import java.time.LocalDate;
+import java.time.ZoneId;
 
 final class CalendarExport {
     static final class Target {
@@ -64,6 +66,7 @@ final class CalendarExport {
     private final Target selected;
     private final Map<String, Map<String, Integer>> palettes = new HashMap<>();
     private boolean waitingForPalette;
+    private final Set<String> changedAccounts = new LinkedHashSet<>();
 
     private CalendarExport(Context c) throws Exception {
         if (!permitted(c)) throw new SyncWork.NeedsSetup("Разрешите доступ к календарю в настройках Dayline.");
@@ -96,11 +99,15 @@ final class CalendarExport {
     }
 
     static synchronized boolean drain(Context c) {
-        return !run(c, false).retry;
+        return !run(c, false, false).retry;
     }
 
     static synchronized String retryAll(Context c) {
-        Status result = run(c, true);
+        return retryAll(c, false);
+    }
+
+    static synchronized String retryAll(Context c, boolean allHistory) {
+        Status result = run(c, true, allHistory);
         if (result.retry) SyncWork.retryLater(c);
         return result.message;
     }
@@ -114,21 +121,39 @@ final class CalendarExport {
         }
     }
 
-    private static Status run(Context c, boolean manual) {
+    private static Status run(Context c, boolean manual, boolean allHistory) {
         Status result = new Status();
         try {
             if (manual || Journal.get(c).dao().hasCalendarWork()) {
                 Diagnostics.record(c, Diagnostics.CALENDAR_SYNC);
                 CalendarExport export = new CalendarExport(c);
                 export.process(result);
-                if (manual) export.requireTarget();
-                String sync = manual ? export.requestSync() : "";
+                Review recent = null;
+                if (manual) {
+                    export.requireTarget();
+                    try {
+                        recent = export.inspect(allHistory ? 0 : recentStart(), true);
+                    } catch (Exception unavailable) {
+                        Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
+                        result.problem("Не удалось проверить очередь Android. Откройте сверку календаря.", false);
+                    }
+                }
+                boolean submitted = export.submitChanges(manual);
                 if (result.message == null) {
-                    Diagnostics.record(c, Diagnostics.CALENDAR_SUCCESS);
-                    if (manual) result.message = "Календарь телефона обновлён. " + sync;
+                    Diagnostics.record(c, Diagnostics.CALENDAR_LOCAL_DONE);
+                    if (!submitted) result.message = SYNC_FAILED;
+                    else if (manual) {
+                        result.message = "Календарь телефона проверен. " + SYNC_REQUESTED;
+                        if (recent != null && !recent.waiting.isEmpty())
+                            result.message += " Ожидают синхронизации " + (allHistory ? "за всё время" : "за 7 дней")
+                                    + " — " + recent.waiting.size() + ".";
+                        if (recent != null && (!recent.missing.isEmpty() || !recent.conflicts.isEmpty()
+                                || !recent.different.isEmpty()))
+                            result.message += " Есть расхождения. Откройте сверку.";
+                    }
                     if (export.waitingForPalette)
-                        result.message = manual ? result.message + " Цвет добавим позже."
-                                : "События записаны. Ждём палитру календаря и повторим окраску.";
+                        result.message = result.message == null ? "События записаны. Ждём палитру календаря и повторим окраску."
+                                : result.message + " Цвет добавим позже.";
                 }
                 result.retry |= export.waitingForPalette;
             }
@@ -143,14 +168,61 @@ final class CalendarExport {
         return result;
     }
 
-    // Only the Android sync adapter can confirm delivery to Google. Never change its settings.
-    private String requestSync() {
+    private static final String SYNC_REQUESTED = "Запрошена синхронизация с Google.";
+    private static final String SYNC_FAILED = "Не удалось запросить синхронизацию Google. Проверьте настройки Android.";
+
+    // One account request flushes the adapter's backlog, including other pending events.
+    // Only explicit user actions may override Android's normal scheduling and backoff.
+    static Bundle syncOptions(boolean manual) {
+        Bundle extras = new Bundle();
+        if (manual) {
+            extras.putBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, true);
+            extras.putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true);
+        }
+        return extras;
+    }
+
+    private boolean requestSync(String account, boolean manual) {
         try {
-            ContentResolver.requestSync(new Account(selected.account, "com.google"), CalendarContract.AUTHORITY, Bundle.EMPTY);
-            return "Синхронизация с Google запрошена.";
+            ContentResolver.requestSync(new Account(account, "com.google"), CalendarContract.AUTHORITY, syncOptions(manual));
+            Diagnostics.record(context, manual ? Diagnostics.SYNC_MANUAL : Diagnostics.SYNC_AUTO);
+            return true;
         } catch (RuntimeException e) {
-            Diagnostics.record(context, Diagnostics.CALENDAR_ERROR);
-            return "Проверьте синхронизацию Google в настройках Android.";
+            Diagnostics.record(context, Diagnostics.SYNC_FAILED);
+            return false;
+        }
+    }
+
+    private boolean submitChanges(boolean manual) {
+        if (manual) changedAccounts.add(selected.account);
+        boolean ok = true;
+        for (String account : changedAccounts) {
+            ok &= requestSync(account, manual && account.equals(selected.account));
+        }
+        if (!changedAccounts.isEmpty()) SyncWork.checkDeliveryLater(context);
+        return ok;
+    }
+
+    static long recentStart() {
+        ZoneId zone = ZoneId.systemDefault();
+        return LocalDate.now(zone).minusDays(6).atStartOfDay(zone).toInstant().toEpochMilli();
+    }
+
+    // WorkManager may start after the user has switched accounts. Inspect only the current
+    // calendar, and never recreate absent events or overwrite corrections made in Google.
+    static synchronized boolean checkDelivery(Context c, boolean refreshRows) {
+        if (!permitted(c) || !SyncWork.prefs(c).contains("calendarId")) return true;
+        try {
+            CalendarExport export = new CalendarExport(c);
+            if (export.selected == null) return true;
+            Review recent = export.inspect(recentStart(), refreshRows);
+            if (recent.waiting.isEmpty()) return true;
+            Diagnostics.record(c, Diagnostics.SYNC_WAITING);
+            export.requestSync(export.selected.account, false);
+            return false;
+        } catch (Exception e) {
+            Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
+            return false;
         }
     }
 
@@ -189,7 +261,10 @@ final class CalendarExport {
                 String marker = CalendarLinks.marker(source, row.id);
                 try {
                     Long existing = CalendarLinks.find(resolver, row.target, marker, row.remote);
-                    if (existing != null) CalendarLinks.remove(resolver, existing, row.target, marker);
+                    if (existing != null) {
+                        CalendarLinks.remove(resolver, existing, row.target, marker);
+                        changedAccounts.add(row.account);
+                    }
                 } catch (CalendarLinks.Conflict conflict) {
                     // A reused ID must never become a future deletion of an unrelated row.
                     Diagnostics.record(context, Diagnostics.CALENDAR_CONFLICT);
@@ -213,6 +288,7 @@ final class CalendarExport {
                         ContentValues color = new ContentValues();
                         color.put(Events.EVENT_COLOR_KEY, key);
                         CalendarLinks.update(resolver, existing, destination.id, marker, color);
+                        changedAccounts.add(destination.account);
                     }
                 } catch (CalendarLinks.Conflict conflict) {
                     Diagnostics.record(context, Diagnostics.CALENDAR_CONFLICT);
@@ -255,18 +331,12 @@ final class CalendarExport {
         ContentValues values = new ContentValues();
         values.put(Events.CUSTOM_APP_PACKAGE, "app.dayline");
         values.put(Events.CUSTOM_APP_URI, marker);
-        if (existing != null && row.calendarPending == 0) {
-            // Nudge only our app metadata. Google may own edits to every visible field.
-            CalendarLinks.update(resolver, existing, selected.id, marker, values);
-            if (!existing.equals(row.calendarEventId)) dao.rebindCalendarEvent(row.id, row.calendarEventId, existing);
-            return true;
-        }
+        // A confirmed single-entry resend follows the exact same path as saving an edit.
         Category category = dao.category(row.type);
         Integer requested = row.calendarColorPending;
         if (requested == null && (existing == null || row.calendarEventId == null)) requested = category.color;
         String key = requested == null ? null : colorKey(selected, requested);
-        String title = category.calendarTitle == null ? category.name : category.calendarTitle;
-        values.put(Events.TITLE, row.subcategoryName == null ? title : title + " · " + row.subcategoryName);
+        values.put(Events.TITLE, eventTitle(category, row));
         values.put(Events.DESCRIPTION, row.comment);
         values.put(Events.DTSTART, row.startTs);
         values.put(Events.DTEND, row.endTs);
@@ -274,12 +344,15 @@ final class CalendarExport {
         if (key != null) values.put(Events.EVENT_COLOR_KEY, key);
         if (existing != null) {
             CalendarLinks.update(resolver, existing, selected.id, marker, values);
+            Diagnostics.record(context, Diagnostics.CALENDAR_UPDATE);
         } else {
             values.put(Events.CALENDAR_ID, selected.id);
             Uri uri = resolver.insert(Events.CONTENT_URI, values);
             if (uri == null) throw new IOException("Запись события не подтверждена");
             existing = ContentUris.parseId(uri);
+            Diagnostics.record(context, Diagnostics.CALENDAR_INSERT);
         }
+        changedAccounts.add(selected.account);
         dao.acknowledgeExport(row, existing, requested, requested != null && key == null);
         return true;
     }
@@ -292,9 +365,8 @@ final class CalendarExport {
             if (row == null || row.endTs == null || (row.calendarEventId == null && row.calendarPending == 0))
                 return "Повтор доступен для завершённых записей, отправленных в календарь или ожидающих отправки.";
             export.publish(row, Mode.RETRY);
-            Diagnostics.record(c, Diagnostics.CALENDAR_SUCCESS);
             if (export.waitingForPalette) SyncWork.retryLater(c);
-            return "Запись передана календарю телефона. " + export.requestSync();
+            return export.submitChanges(true) ? "На телефоне сохранено. " + SYNC_REQUESTED : SYNC_FAILED;
         } catch (SyncWork.NeedsSetup e) {
             Diagnostics.record(c, Diagnostics.CALENDAR_DENIED);
             return e.getMessage();
@@ -307,33 +379,95 @@ final class CalendarExport {
         }
     }
 
-    record Review(Target target, int checked, List<Entry> missing, List<Entry> conflicts, Map<String, String> titles) {}
+    private static String eventTitle(Category category, Entry row) {
+        String title = category.calendarTitle == null ? category.name : category.calendarTitle;
+        return row.subcategoryName == null ? title : title + " · " + row.subcategoryName;
+    }
+
+    record Review(Target target, int checked, List<Entry> missing, List<Entry> conflicts, Map<String, String> titles,
+                  List<Entry> waiting, List<Entry> different, int withoutSyncId, int unknown) {}
+
+    private Review inspect(long from, boolean refreshRows) throws Exception {
+        requireTarget();
+        List<Entry> entries = dao.publishedCalendar(selected.id, selected.account, from);
+        Map<String, Category> categories = new HashMap<>();
+        Map<String, String> titles = new HashMap<>();
+        for (Category category : dao.allCategories()) {
+            categories.put(category.type, category);
+            titles.put(category.type, category.name);
+        }
+        List<Entry> missing = new ArrayList<>(), conflicts = new ArrayList<>();
+        List<Entry> waiting = new ArrayList<>(), different = new ArrayList<>();
+        int withoutSyncId = 0, unknown = 0;
+        for (int i = 0; i < entries.size(); i += 100) {
+            List<Entry> batch = entries.subList(i, Math.min(i + 100, entries.size()));
+            CalendarLinks links = CalendarLinks.batch(resolver, source, batch);
+            for (Entry row : batch) {
+                String marker = CalendarLinks.marker(source, row.id);
+                try {
+                    Long id = links.find(selected.id, marker, row.calendarEventId);
+                    if (id == null) { missing.add(row); continue; }
+                    CalendarLinks.Details details = links.details(id);
+                    if (details == null) { unknown++; continue; }
+                    boolean matches = details.matches(row, eventTitle(categories.get(row.type), row));
+                    if (!matches) different.add(row);
+                    if (details.noSyncId()) withoutSyncId++;
+                    if (details.waiting()) {
+                        waiting.add(row);
+                        if (refreshRows && matches && row.calendarPending == 0) {
+                            try {
+                                if (CalendarLinks.requeue(resolver, id, selected.id, marker, row))
+                                    Diagnostics.record(context, Diagnostics.CALENDAR_REQUEUE);
+                            } catch (RuntimeException unavailable) {
+                                // Other rows and the account-wide sync request are still useful.
+                                Diagnostics.record(context, Diagnostics.CALENDAR_ERROR);
+                            }
+                        }
+                    }
+                } catch (CalendarLinks.Conflict conflict) {
+                    conflicts.add(row);
+                }
+            }
+        }
+        return new Review(selected, entries.size(), missing, conflicts, titles, waiting, different, withoutSyncId, unknown);
+    }
+
+    static synchronized String entryStatus(Context c, long id) throws Exception {
+        CalendarExport export = new CalendarExport(c);
+        export.requireTarget();
+        Entry row = export.dao.entry(id);
+        if (row == null || row.endTs == null) return "Запись изменилась";
+        if (row.calendarTarget != null && !export.bound(row)) return OLD_TARGET;
+        if (row.calendarEventId == null) return "В очереди Dayline";
+        CalendarLinks links = CalendarLinks.batch(export.resolver, export.source, Collections.singletonList(row));
+        try {
+            Long remote = links.find(export.selected.id, CalendarLinks.marker(export.source, id), row.calendarEventId);
+            if (remote == null) return "События нет в календаре телефона";
+            if (row.calendarPending == 1) return "Изменения в очереди Dayline";
+            CalendarLinks.Details details = links.details(remote);
+            if (details == null) return "Состояние синхронизации недоступно";
+            if (!details.matches(row, eventTitle(export.dao.category(row.type), row)))
+                return "Время, название или описание в календаре отличается от журнала";
+            return details.waiting() ? "На телефоне · ждёт синхронизации Google"
+                    : "В календаре телефона · нет ожидающих изменений";
+        } catch (CalendarLinks.Conflict conflict) {
+            return CONFLICT;
+        }
+    }
+
+    static synchronized Review deliverySnapshot(Context c) throws Exception {
+        return new CalendarExport(c).inspect(recentStart(), false);
+    }
 
     static synchronized Review review(Context c, long from) throws Exception {
         Diagnostics.record(c, Diagnostics.CALENDAR_CHECK);
         try {
-            CalendarExport export = new CalendarExport(c);
-            export.requireTarget();
-            Target calendar = export.selected;
-            List<Entry> entries = export.dao.publishedCalendar(calendar.id, calendar.account, from);
-            List<Entry> missing = new ArrayList<>(), conflicts = new ArrayList<>();
-            for (int i = 0; i < entries.size(); i += 100) {
-                List<Entry> batch = entries.subList(i, Math.min(i + 100, entries.size()));
-                CalendarLinks links = CalendarLinks.batch(export.resolver, export.source, batch);
-                for (Entry row : batch) {
-                    try {
-                        if (links.find(calendar.id, CalendarLinks.marker(export.source, row.id), row.calendarEventId) == null)
-                            missing.add(row);
-                    } catch (CalendarLinks.Conflict conflict) {
-                        conflicts.add(row);
-                    }
-                }
-            }
-            if (!missing.isEmpty()) Diagnostics.record(c, Diagnostics.CALENDAR_MISSING);
-            if (!conflicts.isEmpty()) Diagnostics.record(c, Diagnostics.CALENDAR_CONFLICT);
-            Map<String, String> titles = new HashMap<>();
-            for (Category category : export.dao.allCategories()) titles.put(category.type, category.name);
-            return new Review(calendar, entries.size(), missing, conflicts, titles);
+            Review result = new CalendarExport(c).inspect(from, false);
+            if (!result.missing.isEmpty()) Diagnostics.record(c, Diagnostics.CALENDAR_MISSING);
+            if (!result.conflicts.isEmpty()) Diagnostics.record(c, Diagnostics.CALENDAR_CONFLICT);
+            if (!result.waiting.isEmpty()) Diagnostics.record(c, Diagnostics.SYNC_WAITING);
+            if (!result.different.isEmpty()) Diagnostics.record(c, Diagnostics.CALENDAR_DIFFERENT);
+            return result;
         } catch (SyncWork.NeedsSetup e) {
             Diagnostics.record(c, Diagnostics.CALENDAR_DENIED);
             throw e;
@@ -366,10 +500,9 @@ final class CalendarExport {
                 result.problem("Проверьте оставшиеся записи и повторите восстановление.", false);
             }
         }
-        if (restored > 0) Diagnostics.record(c, Diagnostics.CALENDAR_SUCCESS);
         String message = "Восстановлено в календаре телефона " + restored + " из " + chosen.size() + ".";
         if (export.waitingForPalette) SyncWork.retryLater(c);
-        if (restored > 0) message += " " + export.requestSync();
+        if (restored > 0) message += " " + (export.submitChanges(true) ? SYNC_REQUESTED : SYNC_FAILED);
         return result.message == null ? message : message + " " + result.message;
     }
 }

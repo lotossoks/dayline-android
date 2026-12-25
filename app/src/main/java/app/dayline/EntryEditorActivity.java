@@ -53,7 +53,7 @@ public final class EntryEditorActivity extends JournalActivity {
     private boolean mark;
     private Boundary start, end;
     private EditText comment;
-    private TextView save, delete, error, retry;
+    private TextView save, delete, error, retry, delivery;
     private boolean committed;
     private long openedEnd;
     private static final class ChangedEntry extends RuntimeException {}
@@ -149,6 +149,10 @@ public final class EntryEditorActivity extends JournalActivity {
         add(body, save, 12);
         if (id != 0) {
             if (original.calendarTarget != null || original.calendarPending == 1) {
+                delivery = label(this, "Проверяем календарь…");
+                delivery.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+                add(body, delivery, 14);
+                updateDelivery();
                 retry = button(this, "Отправить повторно в календарь", false, this::confirmRetry);
                 add(body, retry, 8);
             }
@@ -446,18 +450,28 @@ public final class EntryEditorActivity extends JournalActivity {
         }
     }
 
+    private void updateDelivery() {
+        TextView status = delivery;
+        background(() -> CalendarExport.entryStatus(getApplicationContext(), id), status::setText, failure ->
+                status.setText(failure instanceof SyncWork.NeedsSetup ? failure.getMessage() : "Состояние календаря недоступно"));
+    }
+
     private void confirmRetry() {
         new AlertDialog.Builder(this).setTitle("Повторить отправку?")
-                .setMessage("Отправим сохранённую версию записи. Если события нет на телефоне, Dayline создаст его заново. "
-                        + "Проверьте, что его нет и в Google, чтобы избежать дубля.")
+                .setMessage("Dayline заменит время, название и описание события сохранёнными данными из журнала. "
+                        + "Изменения этих полей в Google будут потеряны. Несохранённые правки формы не отправятся.\n\n"
+                        + "Если события нет на телефоне, создадим его заново. Проверьте, что его нет и в Google.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Отправить", (dialog, which) -> {
                     retry.setEnabled(false);
+                    delivery.setText("Повторяем отправку…");
                     background(() -> CalendarExport.retryEntry(this, id), result -> {
                         retry.setEnabled(true);
+                        updateDelivery();
                         message(result);
                     }, failure -> {
                         retry.setEnabled(true);
+                        updateDelivery();
                         message("Не удалось повторить отправку");
                     });
                 }).show();

@@ -391,9 +391,6 @@ public abstract class JournalDao extends BreakSeriesDao {
             """)
     abstract List<Entry> publishedCalendar(long target, String account, long from);
 
-    @Query("UPDATE event SET calendar_event_id=:newId WHERE id=:id AND calendar_event_id=:oldId")
-    abstract void rebindCalendarEvent(long id, long oldId, long newId);
-
     @Query("UPDATE event SET calendar_pending = 0, calendar_event_id = :calendarEventId WHERE id = :id")
     public abstract void calendarDone(long id, long calendarEventId);
 

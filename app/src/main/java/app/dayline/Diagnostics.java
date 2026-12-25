@@ -34,7 +34,11 @@ final class Diagnostics {
             CALENDAR_ERROR = "calendar_error", CALENDAR_DENIED = "calendar_denied",
             CALENDAR_CHECK = "calendar_check", CALENDAR_MISSING = "calendar_missing",
             CALENDAR_RESTORE = "calendar_restore", CALENDAR_CONFLICT = "calendar_conflict",
-            CALENDAR_PALETTE = "calendar_palette";
+            CALENDAR_PALETTE = "calendar_palette", CALENDAR_INSERT = "calendar_insert",
+            CALENDAR_UPDATE = "calendar_update", CALENDAR_LOCAL_DONE = "calendar_local_done",
+            CALENDAR_REQUEUE = "calendar_requeue", CALENDAR_DIFFERENT = "calendar_different",
+            SYNC_MANUAL = "sync_requested_manual", SYNC_AUTO = "sync_requested_auto",
+            SYNC_WAITING = "sync_waiting", SYNC_FAILED = "sync_request_failed";
     static final String WIDGET_TAP = "widget_tap", WIDGET_STALE = "widget_stale",
             WIDGET_START = "widget_start", WIDGET_STOP = "widget_stop",
             TIMER_START = "timer_start", TIMER_STOP = "timer_stop", TIMER_STALE = "timer_stale",
@@ -47,7 +51,8 @@ final class Diagnostics {
             TIMELINE_DAY, TIMELINE_TODAY, TIMELINE_ADD, TIMELINE_EDIT, FEED_ARCHIVE, FEED_RECENT,
             CALENDAR_SELECT, CALENDAR_SYNC, CALENDAR_RETRY, CALENDAR_SUCCESS, CALENDAR_ERROR,
             CALENDAR_DENIED, CALENDAR_CHECK, CALENDAR_MISSING, CALENDAR_RESTORE, CALENDAR_CONFLICT,
-            CALENDAR_PALETTE, WIDGET_TAP, WIDGET_STALE, WIDGET_START, WIDGET_STOP, TIMER_START,
+            CALENDAR_INSERT, CALENDAR_UPDATE, CALENDAR_LOCAL_DONE, CALENDAR_REQUEUE, CALENDAR_DIFFERENT,
+            SYNC_MANUAL, SYNC_AUTO, SYNC_WAITING, SYNC_FAILED, CALENDAR_PALETTE, WIDGET_TAP, WIDGET_STALE, WIDGET_START, WIDGET_STOP, TIMER_START,
             TIMER_STOP, TIMER_STALE, SUBJECT_PICK, SUBJECT_CANCEL, NOTIFICATION_STOP,
             BACKGROUND_START, BACKGROUND_STOP, "recording_start", "recording_stop"));
 
@@ -145,6 +150,19 @@ final class Diagnostics {
             queue.moveToFirst();
             calendar.put("pendingWrites", queue.getInt(0)).put("pendingColors", queue.getInt(1))
                     .put("pendingRemovals", queue.getInt(2));
+        }
+        // Provider delivery is independent of the Room queue. Never export provider IDs, text or account.
+        if (calendar.getBoolean("permission") && calendar.getBoolean("selected")) {
+            try {
+                CalendarExport.Review state = CalendarExport.deliverySnapshot(context);
+                calendar.put("providerChecked", state.checked()).put("providerWindowDays", 7)
+                        .put("providerMissing", state.missing().size()).put("providerConflicts", state.conflicts().size())
+                        .put("providerDifferent", state.different().size()).put("providerUnknown", state.unknown())
+                        .put("providerWaiting", state.waiting().size()).put("withoutSyncId", state.withoutSyncId())
+                        .put("providerAvailable", true);
+            } catch (Exception unavailable) {
+                calendar.put("providerAvailable", false);
+            }
         }
         // An interval can have multiple overlapping neighbours. Count a restart at most once.
         try (var rows = db.query("""

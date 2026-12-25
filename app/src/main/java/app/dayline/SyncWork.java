@@ -24,6 +24,21 @@ public final class SyncWork extends Worker {
         queue(app, Kind.CALENDAR);
     }
 
+    // Independent of the write queue: Room can already be empty while the system calendar
+    // still has unsynced rows. Coalesce bursts and bound retries when an adapter is offline.
+    static void checkDeliveryLater(Context c) {
+        try {
+            OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SyncWork.class)
+                    .setInputData(new Data.Builder().putString("kind", "CHECK_DELIVERY").build())
+                    .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setInitialDelay(2, TimeUnit.MINUTES)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES).build();
+            WorkManager.getInstance(c).enqueueUniqueWork("calendar-delivery", ExistingWorkPolicy.KEEP, request);
+        } catch (RuntimeException error) {
+            Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
+        }
+    }
+
     static void retryLater(Context c) {
         try {
             OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(SyncWork.class)
@@ -53,12 +68,13 @@ public final class SyncWork extends Worker {
         manager.cancelUniqueWork("manual-DOCS");
         manager.cancelUniqueWork("DOCS");
         PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(SyncWork.class, 6, TimeUnit.HOURS)
-                .setInputData(input(Kind.CALENDAR)).build();
-        manager.enqueueUniquePeriodicWork("recover-CALENDAR", ExistingPeriodicWorkPolicy.KEEP, request);
+                .setInputData(new Data.Builder().putString("kind", Kind.CALENDAR.name()).putBoolean("periodic", true).build()).build();
+        manager.enqueueUniquePeriodicWork("recover-CALENDAR", ExistingPeriodicWorkPolicy.UPDATE, request);
         // An existing periodic worker may have hours left before its next run after an upgrade.
         LOCAL_WRITES.execute(() -> {
             try {
                 if (Journal.get(c).dao().hasCalendarWork()) calendar(c);
+                if (CalendarExport.permitted(c) && prefs(c).contains("calendarId")) checkDeliveryLater(c);
             } catch (RuntimeException error) {
                 Diagnostics.record(c, Diagnostics.CALENDAR_ERROR);
             }
@@ -67,8 +83,15 @@ public final class SyncWork extends Worker {
 
     @NonNull @Override public Result doWork() {
         Context c = getApplicationContext();
-        if (!"CALENDAR".equals(getInputData().getString("kind"))) return Result.success();
-        return CalendarExport.drain(c) ? Result.success() : Result.retry();
+        String kind = getInputData().getString("kind");
+        if ("CHECK_DELIVERY".equals(kind)) {
+            boolean done = CalendarExport.checkDelivery(c, getRunAttemptCount() == 0);
+            return done || getRunAttemptCount() >= 2 ? Result.success() : Result.retry();
+        }
+        if (!"CALENDAR".equals(kind)) return Result.success();
+        boolean done = CalendarExport.drain(c);
+        if (getInputData().getBoolean("periodic", false)) CalendarExport.checkDelivery(c, false);
+        return done ? Result.success() : Result.retry();
     }
 
     static final class NeedsSetup extends Exception {

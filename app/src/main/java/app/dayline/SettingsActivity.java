@@ -15,6 +15,7 @@ import static app.dayline.Ui.*;
 
 public final class SettingsActivity extends JournalActivity {
     private static final int CALENDAR_PERMISSION = 21;
+    private boolean syncing;
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         page("Настройки");
@@ -58,18 +59,26 @@ public final class SettingsActivity extends JournalActivity {
         LinearLayout calendar = SettingsRows.section(body, "Google Календарь");
         String selected = SyncWork.prefs(this).getString("calendarName", "");
         SettingsRows.link(calendar, "Выбрать календарь", selected.isEmpty() ? null : selected, null, this::chooseCalendar);
-        String status = SyncWork.prefs(this).getString("status_CALENDAR", "");
+        String status = syncing ? "Запрашиваем синхронизацию…"
+                : SyncWork.prefs(this).getString("status_CALENDAR", "");
         SettingsRows.link(calendar, "Синхронизировать", status.isEmpty() ? null : status, null, () -> {
             if (!CalendarExport.permitted(this) || !SyncWork.prefs(this).contains("calendarId")) {
                 chooseCalendar();
                 return;
             }
-            background(() -> CalendarExport.retryAll(this), result -> {
-                message(result);
+            if (syncing) return;
+            syncing = true;
+            load();
+            background(() -> CalendarExport.retryAll(getApplicationContext()), result -> {
+                syncing = false;
                 load();
+            }, error -> {
+                syncing = false;
+                load();
+                message("Не удалось запросить синхронизацию");
             });
         });
-        SettingsRows.link(calendar, "Сверка календаря", "Найти пропуски и восстановить выбранные записи", null, () -> {
+        SettingsRows.link(calendar, "Сверка календаря", "Проверить отправку, изменения и пропуски", null, () -> {
             if (!CalendarExport.permitted(this) || !SyncWork.prefs(this).contains("calendarId")) chooseCalendar();
             else startActivity(new Intent(this, CalendarReviewActivity.class));
         });

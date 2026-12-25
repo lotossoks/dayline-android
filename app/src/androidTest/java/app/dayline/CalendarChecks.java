@@ -109,15 +109,29 @@ final class CalendarChecks {
                 strip.put(Events.EVENT_COLOR_KEY, "8");
                 r.update(uri, strip, null, null);
                 int count = liveEvents(r, SyncWork.prefs(c).getLong("calendarId", -1));
-                CalendarExport.retryEntry(c, item);
-                CalendarExport.retryEntry(c, item);
+                CalendarExport.retryAll(c);
+                CalendarExport.retryAll(c);
                 try (Cursor row = r.query(uri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART,
                         Events.DTEND, Events.CUSTOM_APP_URI}, null, null, null)) {
                     if (!row.moveToFirst() || !"Заголовок из Google".equals(row.getString(0))
                             || !"Описание из Google".equals(row.getString(1)) || row.getLong(2) != now - 9000
-                            || row.getLong(3) != now - 3000 || row.isNull(4) || dao.entry(item).calendarEventId != remote
+                            || row.getLong(3) != now - 3000 || dao.entry(item).calendarEventId != remote
                             || liveEvents(r, SyncWork.prefs(c).getLong("calendarId", -1)) != count)
-                        throw new AssertionError("Single-entry retry must touch metadata only");
+                        throw new AssertionError("Account sync must preserve visible edits");
+                }
+                assertGoogleColor(r, uri, 8);
+                if (CalendarExport.review(c, 0).different().stream().noneMatch(entry -> entry.id == item))
+                    throw new AssertionError("Review missed changed calendar fields");
+                CalendarExport.retryEntry(c, item);
+                if (CalendarExport.review(c, 0).different().stream().anyMatch(entry -> entry.id == item))
+                    throw new AssertionError("Explicit resend left different fields");
+                try (Cursor row = r.query(uri, new String[]{Events.TITLE, Events.DESCRIPTION, Events.DTSTART,
+                        Events.DTEND, Events.CUSTOM_APP_URI}, null, null, null)) {
+                    if (!row.moveToFirst() || !"Учёба · Матан".equals(row.getString(0))
+                            || !"Создание".equals(row.getString(1)) || row.getLong(2) != now - 1000
+                            || row.getLong(3) != now || row.isNull(4) || dao.entry(item).calendarEventId != remote
+                            || liveEvents(r, SyncWork.prefs(c).getLong("calendarId", -1)) != count)
+                        throw new AssertionError("Explicit resend must rewrite the saved fields in place");
                 }
                 assertGoogleColor(r, uri, 8);
                 r.update(uri, strip, null, null);
@@ -159,8 +173,123 @@ final class CalendarChecks {
                 verifyColorChanges(c);
                 verifyDeferredColors(c);
                 verifyStartupRecovery(c);
+                SharedPreferences prefs = SyncWork.prefs(c);
+                long previous = prefs.getLong("calendarId", -1);
+                String account = prefs.getString("calendarAccount", "");
+                try (Fixture offline = new Fixture(c)) {
+                    offline.loadPalette();
+                    offline.select();
+                    verifyHandoff(test);
+                } finally {
+                    prefs.edit().putLong("calendarId", previous).putString("calendarAccount", account).commit();
+                }
             } catch (Exception error) { throw new AssertionError(error); }
         });
+    }
+
+    // Simulate two rows that Android accepted, but no adapter has assigned a source ID.
+    private static void verifyHandoff(Instrumentation test) throws Exception {
+        Context c = test.getTargetContext();
+        var manual = CalendarExport.syncOptions(true);
+        var normal = CalendarExport.syncOptions(false);
+        if (!manual.getBoolean(ContentResolver.SYNC_EXTRAS_MANUAL)
+                || !manual.getBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED)
+                || normal.getBoolean(ContentResolver.SYNC_EXTRAS_MANUAL)
+                || normal.getBoolean(ContentResolver.SYNC_EXTRAS_IGNORE_SETTINGS))
+            throw new AssertionError("Only a user action can request an immediate manual sync");
+        JournalDao dao = Journal.get(c).dao();
+        long now = System.currentTimeMillis() - 60_000;
+        long first = dao.saveClosed(0, "work", now - 60_000, now, "Local A");
+        long second = dao.saveClosed(0, "move", now - 50_000, now, "Local B");
+        long confirmed = dao.saveClosed(0, "work", now - 40_000, now, "Local C");
+        ContentResolver resolver = c.getContentResolver();
+        long calendar = SyncWork.prefs(c).getLong("calendarId", -1);
+        int before = liveEvents(resolver, calendar);
+        try {
+            CalendarExport.drain(c);
+            if (dao.hasCalendarWork()) throw new AssertionError("Expected an empty local queue");
+            for (long id : new long[]{first, second, confirmed}) {
+                Entry entry = dao.entry(id);
+                setProviderStatus(c, entry, id == confirmed ? "known" : null, false);
+            }
+            CalendarExport.retryAll(c);
+            for (long id : new long[]{first, second, confirmed}) {
+                Entry entry = dao.entry(id);
+                Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, entry.calendarEventId);
+                try (Cursor row = resolver.query(uri, new String[]{Events.DIRTY, Events.DTSTART, Events.DTEND}, null, null, null)) {
+                    if (!row.moveToFirst() || row.getInt(0) != (id == confirmed ? 0 : 1)
+                            || row.getLong(1) != entry.startTs || row.getLong(2) != now)
+                        throw new AssertionError("Manual sync must requeue BOTH unacknowledged provider rows without changing time or clean events");
+                }
+            }
+            if (liveEvents(resolver, calendar) != before + 3) throw new AssertionError("Duplicate during handoff");
+            verifyDeliveryReport(c, 2, 2);
+            if (CalendarExport.checkDelivery(c, true))
+                throw new AssertionError("An empty Room queue cannot end delivery checks while provider changes remain");
+            verifyReviewScreen(test);
+            setProviderStatus(c, dao.entry(first), "first", false);
+            setProviderStatus(c, dao.entry(second), "second", true);
+            verifyDeliveryReport(c, 1, 0);
+            setProviderStatus(c, dao.entry(second), "second", false);
+            verifyDeliveryReport(c, 0, 0);
+            if (!CalendarExport.checkDelivery(c, true))
+                throw new AssertionError("Delivery checks should finish once the adapter clears all changes");
+        } finally {
+            for (long id : new long[]{first, second, confirmed}) dao.deleteClosed(id);
+            CalendarExport.drain(c);
+        }
+    }
+
+    private static void verifyReviewScreen(Instrumentation test) {
+        Context c = test.getTargetContext();
+        android.app.Activity page = test.startActivitySync(new Intent(c, CalendarReviewActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        var monitor = test.addMonitor(EntryEditorActivity.class.getName(), null, false);
+        try {
+            // The two unacknowledged rows are present locally, so neither should offer recreation.
+            boolean[] opened = {false};
+            for (int i = 0; i < 50 && !opened[0]; i++) {
+                test.runOnMainSync(() -> {
+                    java.util.ArrayList<android.view.View> matches = new java.util.ArrayList<>();
+                    page.getWindow().getDecorView().findViewsWithText(matches, "Перемещение",
+                            android.view.View.FIND_VIEWS_WITH_TEXT);
+                    var view = matches.stream().filter(android.view.View::isClickable).findFirst().orElse(null);
+                    if (view != null) opened[0] = view.performClick();
+                });
+                if (!opened[0]) android.os.SystemClock.sleep(80);
+            }
+            if (!opened[0]) throw new AssertionError("Review must offer opening an unsynced provider entry");
+            var editor = test.waitForMonitorWithTimeout(monitor, 5000);
+            if (editor == null || editor.getIntent().getLongExtra(EntryEditorActivity.ENTRY_ID, 0) <= 0)
+                throw new AssertionError("Review did not open the editor for the flagged entry");
+            test.runOnMainSync(editor::finish);
+        } finally {
+            test.removeMonitor(monitor);
+            test.runOnMainSync(page::finish);
+        }
+    }
+
+    private static void setProviderStatus(Context c, Entry entry, String sourceId, boolean dirty) {
+        Uri uri = ContentUris.withAppendedId(Events.CONTENT_URI, entry.calendarEventId).buildUpon()
+                .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+                .appendQueryParameter(Calendars.ACCOUNT_NAME, entry.calendarAccount)
+                .appendQueryParameter(Calendars.ACCOUNT_TYPE, "com.google").build();
+        ContentValues update = new ContentValues();
+        update.put(Events.DIRTY, dirty ? 1 : 0);
+        update.put(Events._SYNC_ID, sourceId);
+        if (c.getContentResolver().update(uri, update, null, null) != 1)
+            throw new AssertionError("Fixture could not simulate a sync adapter acknowledgement");
+    }
+
+    private static void verifyDeliveryReport(Context c, int waiting, int noId) throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        Diagnostics.write(c, Journal.get(c), bytes, System.currentTimeMillis());
+        String json = bytes.toString("UTF-8");
+        var calendar = new org.json.JSONObject(json).getJSONObject("calendar");
+        if (calendar.getInt("pendingWrites") != 0 || calendar.getInt("providerWaiting") != waiting
+                || calendar.getInt("withoutSyncId") != noId || json.contains("Local A")
+                || json.contains("dayline-offline-fixture-"))
+            throw new AssertionError("Report must distinguish provider backlog from local writes without private fields");
     }
 
     private static void verifyStartupRecovery(Context c) {
