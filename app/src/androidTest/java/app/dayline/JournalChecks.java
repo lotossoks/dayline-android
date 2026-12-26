@@ -26,11 +26,58 @@ public final class JournalChecks {
         test.upgradeV4(context);
         test.switches(context);
         test.quickRestart(context);
+        test.runningEditor(context);
         test.backgroundsAndArchive(context);
         test.foregroundCommands(context);
         test.manualAndSubjects(context);
         test.calendarColorWindow(context);
         return test.checks;
+    }
+
+    private void runningEditor(Context context) {
+        String db = "active-editor.db";
+        context.deleteDatabase(db);
+        Journal journal = Journal.open(context, db);
+        try {
+            JournalDao dao = journal.dao();
+            long t = System.currentTimeMillis() - 3_600_000;
+            long math = dao.subcategories("study").get(0).id;
+            long micro = dao.subcategories("study").get(1).id;
+            dao.switchTo("work", 0, t);
+            long work = dao.active().id;
+            dao.switchSubject("study", math, 0, -1, t + 60_000);
+            long study = dao.active().id;
+            long revision = dao.foregroundRevision();
+            rejects(() -> dao.saveRunning(work, "study", math, t, null, null, null));
+            rejects(() -> dao.saveRunning(study, "study", null, t, null, null, null));
+            rejects(() -> dao.saveRunning(work, "move", null, System.currentTimeMillis() + 60_000, null, null, null));
+            rejects(() -> dao.saveRunning(work, "office", math, t, null, null, null));
+            check(dao.activeForegrounds().size() == 2 && dao.entry(work).startTs == t
+                    && dao.foregroundRevision() == revision && dao.pendingCalendar().isEmpty(), "invalid edits are atomic");
+            dao.saveRunning(work, "study", micro, t + 90_000, "2", null, null);
+            check(dao.activeSubject("study", micro).id == work && dao.activeSubject("study", math).id == study
+                    && dao.reminderState().seriesStart() == t + 60_000 && dao.reminderState().seriesId() == study,
+                    "both subjects run and earliest corrected start sets deadline");
+            check(!dao.switchTo("work", 0, revision, t + 95_000)
+                    && !dao.switchTo("work", work, t + 95_000), "old widget and category commands ignored");
+            dao.saveRunning(work, "study", micro, t - 60_000, "3", null, null);
+            check(dao.reminderState().seriesStart() == t - 60_000, "earlier edit moves shared countdown");
+            dao.saveRunning(work, "office", null, t - 60_000, "4", null, null);
+            check(dao.activeBackgrounds().get(0).id == work && dao.reminderState().seriesStart() == t + 60_000
+                    && dao.pendingCalendar().isEmpty(), "move to background keeps time and updates countdown");
+            check(dao.deleteRunning(study) && dao.reminderState().seriesId() == 0
+                    && dao.pendingCalendar().isEmpty() && dao.removals().isEmpty(), "discard leaves no reminder or export");
+            dao.saveRunning(work, "break", null, t, "note", t + 120_000, null);
+            check(dao.entry(work).timerClosed && dao.entry(work).endTs == t + 120_000
+                    && dao.lastBreakStart() == t && dao.pendingCalendar().size() == 1, "stop saves category and queues once");
+            rejects(() -> dao.saveRunning(work, "work", null, t, null, null, null));
+            check(!dao.deleteRunning(work), "cannot discard a stopped entry through live editor");
+            dao.switchTo("break", 0, t + 125_000);
+            long restart = dao.active().id;
+            check(dao.saveRunning(restart, "break", null, t + 125_000, "next", t + 150_000, null) == work
+                    && "note\nnext".equals(dao.entry(work).comment) && dao.entry(restart) == null,
+                    "stop in editor follows the quick restart rule");
+        } finally { journal.close(); context.deleteDatabase(db); }
     }
 
     private void quickRestart(Context context) {

@@ -325,12 +325,12 @@ public final class TimelineActivity extends JournalActivity {
         card.setContentDescription((end == null ? "Идёт · " : "Изменить запись · ") + name + " · "
                 + FULL.format(start) + (end == null ? "" : " — " + FULL.format(end)));
         card.setFocusable(true);
-        if (end != null) card.setOnClickListener(v -> {
+        card.setOnClickListener(v -> {
             Diagnostics.record(this, Diagnostics.TIMELINE_EDIT);
             startActivityForResult(new Intent(this, EntryEditorActivity.class)
-                    .putExtra(EntryEditorActivity.ENTRY_ID, entry.id), EDIT);
+                    .putExtra(EntryEditorActivity.ENTRY_ID, entry.id)
+                    .putExtra(EntryEditorActivity.RUNNING, entry.endTs == null), EDIT);
         });
-        else card.setOnClickListener(v -> message("Таймер работает. Завершите его на экране «Сегодня»."));
         place(events, card, left, top, cardWidth, height);
     }
 

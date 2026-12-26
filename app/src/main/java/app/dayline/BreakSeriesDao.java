@@ -27,6 +27,19 @@ abstract class BreakSeriesDao {
         writeReminder(BreakReminderRow.from(state));
     }
 
+    // A correction can move the start of the shared countdown in either direction.
+    // Keep an earlier origin from a timer that already stopped while another one ran.
+    void correctBreakSeries(long editedId) {
+        State state = reminderState();
+        Entry first = firstBreakTimer();
+        if (first == null || state.seriesId() == 0) {
+            syncBreakSeries();
+        } else if (state.seriesId() == editedId || first.startTs < state.seriesStart()) {
+            saveReminder(new State(state.requestId(), state.triggerAt(), state.snoozeCount(), state.snoozedUntil(),
+                    state.skippedAt(), first.id, first.startTs, state.notifiedDue()));
+        }
+    }
+
     /** Caller holds the transaction that changed the timers or their eligibility. */
     void syncBreakSeries() {
         State state = reminderState();

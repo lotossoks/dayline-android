@@ -112,6 +112,12 @@ public final class DiagnosticsChecks {
             check(actions.length() == Diagnostics.LIMIT && actions.getJSONObject(0).getLong("offsetMs") == 0
                     && Diagnostics.ENTRY_EDIT.equals(actions.getJSONObject(0).getString("action")),
                     "old actions evicted and remaining offsets rebased");
+            Diagnostics.record(isolated, Diagnostics.ENTRY_EDIT_RUNNING);
+            actions = read(isolated, journal, now).getJSONArray("actions");
+            check(Diagnostics.count(isolated) == 1000 && actions.length() == 1000
+                    && Diagnostics.ENTRY_EDIT.equals(actions.getJSONObject(998).getString("action"))
+                    && Diagnostics.ENTRY_EDIT_RUNNING.equals(actions.getJSONObject(999).getString("action")),
+                    "after overflow the newest action is retained at the end of the rolling history");
             Diagnostics.clear(isolated);
             check(Diagnostics.enabled(isolated) && Diagnostics.count(isolated) == 0
                     && read(isolated, journal, now).getJSONArray("actions").length() == 0

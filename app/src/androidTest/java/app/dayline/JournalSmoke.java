@@ -341,6 +341,80 @@ final class JournalSmoke {
         }
     }
 
+    void runLive() {
+        open();
+        tap("Запустить Работа");
+        await(() -> active("work"), "work running");
+        Entry work = dao.activeOfType("work");
+        String note = "Начал раньше";
+        ZoneId zone = ZoneId.systemDefault();
+        var started = java.time.Instant.ofEpochMilli(work.startTs).atZone(zone);
+        var corrected = started.minusMinutes(16).withSecond(0).withNano(0);
+        long from = corrected.toInstant().toEpochMilli();
+        var monitor = test.addMonitor(EntryEditorActivity.class.getName(), null, false);
+        try {
+            tap("Изменить текущее занятие · Работа");
+            Activity editor = test.waitForMonitorWithTimeout(monitor, 5000);
+            if (editor == null) throw new AssertionError("running pencil opens standard editor");
+            await(() -> find("Стоп") != null && find("Работа") != null, "populated running form");
+            if (find("Окончание") != null || find("Отправить повторно в календарь") != null)
+                throw new AssertionError("open interval cannot have an end or calendar retry");
+            if (!corrected.toLocalDate().equals(started.toLocalDate())) {
+                pick("Дата начала, " + started.format(DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.ROOT)),
+                        DatePicker.class, p -> p.updateDate(corrected.getYear(), corrected.getMonthValue()-1, corrected.getDayOfMonth()));
+            }
+            pick("Время начала, " + started.format(DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)),
+                    TimePicker.class, p -> { p.setHour(corrected.getHour()); p.setMinute(corrected.getMinute()); });
+            enter("Комментарий", note);
+            test.runOnMainSync(editor::recreate);
+            await(() -> editor.isDestroyed() && find(note) != null && find("Стоп") != null, "live draft survives recreation");
+            tapReachable("Сохранить");
+            await(() -> find("Завершить · Работа") != null && dao.entry(work.id).startTs == from, "save keeps timer going");
+        } finally { test.removeMonitor(monitor); }
+        Entry saved = dao.entry(work.id);
+        if (!note.equals(saved.comment) || saved.endTs != null || saved.calendarPending != 0
+                || saved.calendarEventId != null || dao.reminderState().seriesStart() != from
+                || dao.latestEventId() != work.id) throw new AssertionError("timer split, sent early or reminder not moved");
+
+        tap("Запустить Перемещение");
+        await(() -> active("move"), "parallel timer");
+        Entry move = dao.activeOfType("move");
+        tap("Изменить текущее занятие · Работа");
+        tapReachable("Работа");
+        tapReachable("Учёба");
+        tapReachable("Выберите подкатегорию");
+        tapReachable("Матан");
+        enter(note, "Матан с начала");
+        long beforeStop = System.currentTimeMillis();
+        tapReachable("Стоп");
+        await(() -> dao.entry(work.id).endTs != null && find("Завершить · Перемещение") != null, "stop saves form");
+        Entry stopped = dao.entry(work.id);
+        if (stopped.endTs < beforeStop || stopped.startTs != from || !"Матан".equals(stopped.subcategoryName)
+                || !"Матан с начала".equals(stopped.comment) || dao.entry(move.id).endTs != null
+                || dao.reminderState().seriesId() != 0) throw new AssertionError("stop must only close the edited timer");
+        tap("Изменить текущее занятие · Перемещение");
+        enter("Комментарий", "Не перезаписывать");
+        if (!Tracker.switchFromWidget(context, move.type, move.id, dao.foregroundRevision(), System.currentTimeMillis()))
+            throw new AssertionError("widget stops while editor is open");
+        long closedAt = dao.entry(move.id).endTs;
+        tapReachable("Сохранить");
+        await(() -> find("Запустить Перемещение") != null, "stale form returns to updated journal");
+        if (dao.entry(move.id).endTs != closedAt || dao.entry(move.id).comment != null || dao.active() != null)
+            throw new AssertionError("stale live form modified a finished timer");
+
+        tapReachable("Начать отметку · В офисе");
+        await(() -> dao.activeOfType("office") != null, "background started");
+        long mark = dao.activeOfType("office").id;
+        tapReachable("Изменить текущую отметку · В офисе");
+        tapReachable("Удалить");
+        tapReachable("Отмена");
+        if (dao.entry(mark) == null) throw new AssertionError("cancel preserves mark");
+        tapReachable("Удалить");
+        tapReachable("Удалить запись");
+        await(() -> dao.entry(mark) == null && find("Начать отметку · В офисе") != null,
+                "discard running mark without exporting it");
+    }
+
     void runEditor() {
         if (dao.active() != null || dao.pendingDraft() != null) throw new AssertionError("Use an idle test journal");
         String note = "Проверка ручной записи " + SystemClock.elapsedRealtime();
@@ -412,9 +486,9 @@ final class JournalSmoke {
         tap("Запустить Работа"); await(() -> active("work"), "work started from app");
         long workId = dao.active().id;
         await(() -> find("Остановить Работа") != null, "work shown");
-        tap("Добавить комментарий");
+        tap("Изменить текущее занятие · Работа");
         enter("Комментарий", "Разобрать почту");
-        tap("Сохранить");
+        tapReachable("Сохранить");
         await(() -> "Разобрать почту".equals(dao.entry(workId).comment), "current comment saved");
         tap("Запустить Перемещение"); await(() -> active("move"), "second timer starts");
         long moveId = dao.activeOfType("move").id;

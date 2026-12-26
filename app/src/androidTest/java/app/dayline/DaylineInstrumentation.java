@@ -17,6 +17,8 @@ public final class DaylineInstrumentation extends Instrumentation {
             int feedChecks = JournalFeedChecks.run(getTargetContext());
             int breakChecks = BreakTimelineChecks.run(getTargetContext());
             int backups = BackupChecks.run(getTargetContext());
+            if ("true".equals(options.getString("live")))
+                CalendarChecks.withTestGoogleCalendar(this, new JournalSmoke(this)::runLive);
             if ("true".equals(options.getString("feed"))) new JournalSmoke(this).runFeed();
             if ("true".equals(options.getString("compact"))) new CompactWidgetChecks(this).run();
             if ("true".equals(options.getString("editor"))) new JournalSmoke(this).runEditor();
@@ -43,7 +45,7 @@ public final class DaylineInstrumentation extends Instrumentation {
                     + " Background=" + options.getString("background", "false")
                     + " Subjects=" + options.getString("subjects", "false")
                     + " FeedUI=" + options.getString("feed", "false")
-                    + " Editor=" + options.getString("editor", "false") + " UI=" + options.getString("smoke") + "\n");
+                    + " Editor=" + options.getString("editor", "false") + " Live=" + options.getString("live", "false") + " UI=" + options.getString("smoke") + "\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable e) {
             result.putString("stream", "FAIL: " + Log.getStackTraceString(e) + "\n");

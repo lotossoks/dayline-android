@@ -85,12 +85,22 @@ final class TimelineChecks {
         String tick = "Добавить запись · " + local.format(DateTimeFormatter.ofPattern("dd.MM HH:mm", TimeMath.RU));
         String note = "Таймлайн " + SystemClock.uptimeMillis();
         long parallel = insert(dao, "office", selected - 60_000, selected + TimeMath.HOUR);
+        long live = insert(dao, "office", now - 900_000, null);
         Activity home = test.startActivitySync(new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         try {
             Activity first = opened(TimelineActivity.class, () -> tap(home, "Таймлайн"));
             await(() -> named(first, "Последние 24 часа") != null && !named(first, "На сутки вперёд").isEnabled()
                     && sheet(first).getScrollY() > 0, "fresh timeline starts at now");
+            String runningTitle = "Идёт · В офисе";
+            await(() -> card(first, runningTitle) != null, "active mark on timeline");
+            Activity current = opened(EntryEditorActivity.class,
+                    () -> test.runOnMainSync(() -> card(first, runningTitle).performClick()));
+            await(() -> named(current, "Стоп") != null && named(current, "Окончание") == null,
+                    "active card opens timer editor");
+            tap(current, "Назад");
+            await(first::hasWindowFocus, "back to live timeline");
+            check(dao.entry(live).endTs == null, "back keeps timer running");
             tap(first, "На сутки назад");
             await(() -> named(first, tick) != null && named(first, "Сутки назад") != null, "previous window");
             test.runOnMainSync(() -> sheet(first).scrollTo(0, Ui.dp(context, 300)));
@@ -142,6 +152,7 @@ final class TimelineChecks {
             tap(timeline, "Назад");
             await(home::hasWindowFocus, "back to home");
         } finally {
+            dao.deleteRunning(live);
             dao.deleteClosed(parallel);
             for (Entry entry : dao.periodEntries(selected, selected + Timeline.STEP))
                 if (note.equals(entry.comment)) dao.deleteClosed(entry.id);

@@ -215,22 +215,7 @@ public abstract class JournalDao extends BreakSeriesDao {
             throw new IllegalArgumentException("Проверьте категорию и время записи");
         Entry row = id == 0 ? new Entry() : entry(id);
         if (row == null || (id != 0 && row.endTs == null)) throw new IllegalArgumentException("Запись уже изменилась");
-        if (target.archived && (id == 0 || !row.type.equals(type)))
-            throw new IllegalArgumentException("Категория недоступна");
-        if (target.background && subcategoryId != null)
-            throw new IllegalArgumentException("Для фона подкатегории недоступны");
-        if (subcategoryId == null && !(id != 0 && type.equals(row.type) && row.subcategoryId == null)
-                && !subcategories(type).isEmpty()) throw new IllegalArgumentException("Выберите подкатегорию");
-        String name = null;
-        if (subcategoryId != null) {
-            if (type.equals(row.type) && subcategoryId.equals(row.subcategoryId)) name = row.subcategoryName;
-            else {
-                Subcategory selected = subcategory(subcategoryId);
-                if (selected == null || selected.archived || !selected.type.equals(type))
-                    throw new IllegalArgumentException("Выберите подкатегорию");
-                name = selected.name;
-            }
-        }
+        String name = checkedSubject(row, target, subcategoryId);
         if (id != 0) {
             editClosed(id, type, subcategoryId, name, start, end, comment);
             return id;
@@ -243,6 +228,80 @@ public abstract class JournalDao extends BreakSeriesDao {
         row.comment = comment;
         row.calendarPending = 1;
         return target.background ? insertEvent(row) : insertForeground(row);
+    }
+
+    private String checkedSubject(Entry row, Category target, Long subcategoryId) {
+        String type = target.type;
+        if (target.archived && (row.id == 0 || !row.type.equals(type)))
+            throw new IllegalArgumentException("Категория недоступна");
+        if (target.background && subcategoryId != null)
+            throw new IllegalArgumentException("Для фона подкатегории недоступны");
+        if (subcategoryId == null && !(row.id != 0 && type.equals(row.type) && row.subcategoryId == null)
+                && !subcategories(type).isEmpty()) throw new IllegalArgumentException("Выберите подкатегорию");
+        String name = null;
+        if (subcategoryId != null) {
+            if (type.equals(row.type) && subcategoryId.equals(row.subcategoryId)) name = row.subcategoryName;
+            else {
+                Subcategory selected = subcategory(subcategoryId);
+                if (selected == null || selected.archived || !selected.type.equals(type))
+                    throw new IllegalArgumentException("Выберите подкатегорию");
+                name = selected.name;
+            }
+        }
+        return name;
+    }
+
+    @Query("""
+            UPDATE event SET type=:type, subcategory_id=:subject, subcategory_name=:name,
+                start_ts=:start, comment=:note WHERE id=:id AND end_ts IS NULL
+            """)
+    abstract void updateRunning(long id, String type, Long subject, String name, long start, String note);
+
+    @Query("UPDATE metric SET ts=:start WHERE event_id=:id AND kind='tracking_start'")
+    abstract void correctTrackingStart(long id, long start);
+
+    @Query("DELETE FROM metric WHERE event_id=:id AND kind='break_start'")
+    abstract void removeBreakStart(long id);
+
+    @Transaction
+    long saveRunning(long id, String type, Long subject, long start, String note, Long stopAt, CalendarSelection selected) {
+        Entry row = entry(id);
+        if (row == null || row.endTs != null) throw new IllegalArgumentException("Таймер уже остановлен");
+        long now = System.currentTimeMillis();
+        if (start <= 0 || start > now || (stopAt != null && (stopAt < start || stopAt > now)))
+            throw new IllegalArgumentException("Начало не может быть в будущем");
+        Category target = category(type);
+        if (target == null || target.archived) throw new IllegalArgumentException("Категория недоступна");
+        String name = checkedSubject(row, target, subject);
+        Entry other = activeSubject(type, subject);
+        if (stopAt == null && other != null && other.id != id)
+            throw new IllegalArgumentException(target.background ? "Эта отметка уже включена" : "Это занятие уже идёт");
+        boolean categoryChanged = !row.type.equals(type);
+        boolean subjectChanged = !java.util.Objects.equals(row.subcategoryId, subject);
+        if (categoryChanged || subjectChanged) advanceForegroundRevision();
+        if (categoryChanged || row.startTs != start) {
+            correctTrackingStart(id, start);
+            removeBreakStart(id);
+            if (!target.background && Category.BREAK.equals(target.role)) log(JournalMetric.BREAK_START, start, id);
+        }
+        updateRunning(id, type, subject, name, start, note);
+        if (categoryChanged || row.startTs != start) correctBreakSeries(id);
+        if (stopAt == null) return id;
+        long saved = stopTimer(entry(id), stopAt, selected);
+        syncBreakSeries();
+        return saved;
+    }
+
+    @Query("DELETE FROM event WHERE id=:id AND end_ts IS NULL AND calendar_target IS NULL AND calendar_event_id IS NULL")
+    abstract int removeRunning(long id);
+
+    @Transaction
+    boolean deleteRunning(long id) {
+        if (removeRunning(id) != 1) return false;
+        removeEventMetrics(id);
+        advanceForegroundRevision();
+        correctBreakSeries(id);
+        return true;
     }
 
     @Query("INSERT INTO calendar_removal (id,target,account,remote,start,end) SELECT id,calendar_target,calendar_account,calendar_event_id,exported_start,exported_end FROM event WHERE id=:id AND calendar_target IS NOT NULL AND calendar_account IS NOT NULL")
@@ -286,14 +345,14 @@ public abstract class JournalDao extends BreakSeriesDao {
 
     // Called inside the stop transaction. Keep live IDs distinct so a stale notification
     // can never stop a new run. Only the earlier event may have reached the provider.
-    private void stopTimer(Entry current, long now, CalendarSelection selected) {
+    private long stopTimer(Entry current, long now, CalendarSelection selected) {
         long end = Math.max(current.startTs, now);
         Entry previous = previousTimer(current.type, current.subcategoryId, current.startTs);
         if (previous == null || current.calendarTarget != null || current.calendarEventId != null
                 || ((previous.calendarTarget != null || previous.calendarEventId != null)
                     && (selected == null || !selected.matches(previous)))) {
             finishTimer(current.id, end, current.comment);
-            return;
+            return current.id;
         }
         String note = previous.comment;
         if (note == null || note.trim().isEmpty()) note = current.comment;
@@ -302,6 +361,7 @@ public abstract class JournalDao extends BreakSeriesDao {
         finishTimer(previous.id, end, note);
         finishTimer(current.id, end, current.comment);
         deleteClosed(current.id);
+        return previous.id;
     }
 
     @Query("SELECT * FROM event WHERE type=:type AND end_ts IS NULL ORDER BY id DESC LIMIT 1")

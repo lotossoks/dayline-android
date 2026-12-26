@@ -25,7 +25,7 @@ final class Diagnostics {
 
     static final String ENTRY_ADD = "entry_add", ENTRY_EDIT = "entry_edit", ENTRY_SAVE = "entry_save",
             ENTRY_DELETE = "entry_delete", ENTRY_INVALID = "entry_invalid", ENTRY_CANCEL = "entry_cancel",
-            ENTRY_MERGE = "entry_merge";
+            ENTRY_MERGE = "entry_merge", ENTRY_EDIT_RUNNING = "entry_edit_running";
     static final String TIMELINE_DAY = "timeline_day", TIMELINE_TODAY = "timeline_today",
             TIMELINE_ADD = "timeline_add", TIMELINE_EDIT = "timeline_edit",
             FEED_ARCHIVE = "feed_archive", FEED_RECENT = "feed_recent";
@@ -47,7 +47,7 @@ final class Diagnostics {
             BACKGROUND_START = "background_start", BACKGROUND_STOP = "background_stop";
 
     private static final Set<String> ALLOWED = new HashSet<>(Arrays.asList(
-            ENTRY_ADD, ENTRY_EDIT, ENTRY_SAVE, ENTRY_DELETE, ENTRY_INVALID, ENTRY_CANCEL, ENTRY_MERGE,
+            ENTRY_ADD, ENTRY_EDIT, ENTRY_EDIT_RUNNING, ENTRY_SAVE, ENTRY_DELETE, ENTRY_INVALID, ENTRY_CANCEL, ENTRY_MERGE,
             TIMELINE_DAY, TIMELINE_TODAY, TIMELINE_ADD, TIMELINE_EDIT, FEED_ARCHIVE, FEED_RECENT,
             CALENDAR_SELECT, CALENDAR_SYNC, CALENDAR_RETRY, CALENDAR_SUCCESS, CALENDAR_ERROR,
             CALENDAR_DENIED, CALENDAR_CHECK, CALENDAR_MISSING, CALENDAR_RESTORE, CALENDAR_CONFLICT,

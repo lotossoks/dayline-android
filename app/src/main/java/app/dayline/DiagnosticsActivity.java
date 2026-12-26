@@ -42,8 +42,8 @@ public final class DiagnosticsActivity extends JournalActivity {
             refreshCount();
         });
         add(details, recording, 0);
-        add(details, label(this, "Включите запись и повторите проблему. В отчёт попадут последние "
-                + Diagnostics.LIMIT + " действий и паузы между ними. Выключение записи сохранит эти данные."), 4);
+        add(details, label(this, "На телефоне хранятся последние "
+                + Diagnostics.LIMIT + " действий. Когда список заполнится, каждое новое действие заменит самое старое. Выключение записи сохранит список."), 4);
         count = label(this, "");
         add(details, count, 10);
         clear = button(this, "Очистить действия", false, () -> {

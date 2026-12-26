@@ -58,6 +58,10 @@ final class Tracker {
 
     static void afterHistoryChange(Context c) {
         dispatch(() -> SyncWork.calendar(c));
+        afterTimerEdit(c);
+    }
+
+    static void afterTimerEdit(Context c) {
         dispatch(() -> notifyViews(c));
         dispatch(() -> Breaks.refresh(c));
     }

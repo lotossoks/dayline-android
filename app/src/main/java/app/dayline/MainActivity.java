@@ -2,7 +2,6 @@ package app.dayline;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -18,9 +17,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.WindowManager;
 import android.widget.BaseAdapter;
-import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -100,10 +97,6 @@ public final class MainActivity extends Activity {
     private long revealId;
     private long journalRevision;
     private int refreshVersion;
-    private AlertDialog commentDialog;
-    private EditText commentInput;
-    private long commentId;
-    private String commentActivity;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -131,11 +124,6 @@ public final class MainActivity extends Activity {
             registerReceiver(receiver, changes, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerLegacyUpdates(changes);
-        }
-        if (saved != null && saved.containsKey("commentId")) {
-            showComment(saved.getLong("commentId"), saved.getString("commentActivity"),
-                    saved.getString("commentText"), saved.getInt("commentSelectionStart"),
-                    saved.getInt("commentSelectionEnd"));
         }
     }
 
@@ -184,22 +172,11 @@ public final class MainActivity extends Activity {
         out.putInt("scrollTop", scrollTop);
         out.putLong("scrollEntryId", scrollEntryId);
         out.putBoolean("notificationPromptPending", notificationPromptPending);
-        if (commentDialog != null) {
-            out.putLong("commentId", commentId);
-            out.putString("commentActivity", commentActivity);
-            out.putString("commentText", commentInput.getText().toString());
-            out.putInt("commentSelectionStart", commentInput.getSelectionStart());
-            out.putInt("commentSelectionEnd", commentInput.getSelectionEnd());
-        }
     }
 
     @Override protected void onDestroy() {
         unregisterReceiver(receiver);
         main.removeCallbacksAndMessages(null);
-        if (commentDialog != null) {
-            commentDialog.setOnDismissListener(null);
-            commentDialog.dismiss();
-        }
         super.onDestroy();
     }
 
@@ -388,11 +365,18 @@ public final class MainActivity extends Activity {
         startActivityForResult(new Intent(this, EntryEditorActivity.class).putExtra(EntryEditorActivity.ENTRY_ID, id), EDIT_ENTRY);
     }
 
+    private void editRunning(Entry entry) {
+        startActivityForResult(new Intent(this, EntryEditorActivity.class)
+                .putExtra(EntryEditorActivity.ENTRY_ID, entry.id)
+                .putExtra(EntryEditorActivity.RUNNING, true), EDIT_ENTRY);
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != EDIT_ENTRY || result != RESULT_OK) return;
-        revealId = data == null ? 0 : data.getLongExtra(EntryEditorActivity.ENTRY_ID, 0);
-        toast(revealId == 0 ? "Запись удалена" : "Запись сохранена");
+        revealId = data == null || data.getBooleanExtra(EntryEditorActivity.RUNNING, false)
+                ? 0 : data.getLongExtra(EntryEditorActivity.ENTRY_ID, 0);
+        toast(data == null ? "Запись удалена" : "Запись сохранена");
     }
 
     private ImageButton iconAction(int icon, String description, Runnable action) {
@@ -428,9 +412,8 @@ public final class MainActivity extends Activity {
             elapsedClocks.put(elapsed, entry.startTs);
             add(details, elapsed, 0);
             weight(actions, details);
-            ImageButton comment = iconAction(R.drawable.ic_edit, (hasComment(entry) ? "Изменить комментарий" : "Добавить комментарий")
-                    + (active.size() == 1 ? "" : " · " + name), () -> editComment(entry));
-            actions.addView(comment);
+            actions.addView(iconAction(R.drawable.ic_edit, "Изменить текущее занятие · " + name,
+                    () -> editRunning(entry)));
             actions.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 6), 1));
             TextView stop = button(this, "Стоп", false, () -> switchActivity(entry.type, entry.id));
             stop.setContentDescription("Завершить · " + name);
@@ -481,7 +464,16 @@ public final class MainActivity extends Activity {
                     }
                 });
             });
-            add(actions, toggle, actions.getChildCount() == 0 ? 0 : 4);
+            int gap = actions.getChildCount() == 0 ? 0 : 4;
+            if (session == null) add(actions, toggle, gap);
+            else {
+                LinearLayout runningRow = row(this);
+                weight(runningRow, toggle);
+                runningRow.addView(new Space(this), new LinearLayout.LayoutParams(dp(this, 6), 1));
+                runningRow.addView(iconAction(R.drawable.ic_edit, "Изменить текущую отметку · " + category.name,
+                        () -> editRunning(session)));
+                add(actions, runningRow, gap);
+            }
         }
         return actions;
     }
@@ -576,70 +568,7 @@ public final class MainActivity extends Activity {
         return entry.comment != null && !entry.comment.isEmpty();
     }
 
-    private void editComment(Entry entry) {
-        String note = hasComment(entry) ? entry.comment : "";
-        showComment(entry.id, activityName(entry.type), note, note.length(), note.length());
-    }
-
-    private void showComment(long id, String activity, String note, int selectionStart, int selectionEnd) {
-        LinearLayout form = column(this);
-        pad(form, 20, 12);
-        EditText input = input(this, "Комментарий", note, true);
-        input.setMaxLines(8);
-        int start = Math.max(0, Math.min(input.length(), selectionStart));
-        int end = Math.max(0, Math.min(input.length(), selectionEnd));
-        input.setSelection(start, end);
-        add(form, input, 0);
-        commentId = id;
-        commentActivity = activity;
-        commentInput = input;
-        commentDialog = new AlertDialog.Builder(this)
-                .setTitle(activity + " · комментарий")
-                .setView(form)
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Сохранить", null)
-                .create();
-        commentDialog.setOnDismissListener(dialog -> {
-            commentDialog = null;
-            commentInput = null;
-            if (resumed && !isFinishing()) offerNotificationPermission();
-        });
-        commentDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        input.requestFocus();
-        commentDialog.show();
-        AlertDialog editor = commentDialog;
-        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> saveComment(id, editor, input));
-    }
-
-    private void saveComment(long id, AlertDialog editor, EditText input) {
-        String note = input.getText().toString();
-        View save = editor.getButton(AlertDialog.BUTTON_POSITIVE);
-        save.setEnabled(false);
-        input.setEnabled(false);
-        Context context = getApplicationContext();
-        JOURNAL_WORK.execute(() -> {
-            try {
-                Journal.get(context).dao().comment(id, note);
-                SyncWork.calendar(context);
-                main.post(() -> {
-                    if (isDestroyed() || isFinishing()) return;
-                    editor.dismiss();
-                    if (resumed) refresh();
-                });
-            } catch (RuntimeException error) {
-                Log.e(TAG, "Saving comment", error);
-                main.post(() -> {
-                    if (isDestroyed() || isFinishing() || commentDialog != editor) return;
-                    save.setEnabled(true);
-                    input.setEnabled(true);
-                    if (resumed) toast("Не удалось сохранить комментарий");
-                });
-            }
-        });
-    }
-
     private void offerNotificationPermission() {
-        if (commentDialog != null) return;
         if (notificationPromptPending || !active.isEmpty()) {
             notificationPromptPending = false;
             requestNotifications();

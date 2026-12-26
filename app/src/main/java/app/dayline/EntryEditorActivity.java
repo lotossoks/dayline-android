@@ -19,6 +19,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.Spinner;
 import android.widget.TextView;
+import app.dayline.core.TimeMath;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -34,7 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import static app.dayline.Ui.*;
 
 public final class EntryEditorActivity extends JournalActivity {
-    static final String ENTRY_ID = "entryId";
+    static final String ENTRY_ID = "entryId", RUNNING = "running";
     static final String PREFILL_START = "prefillStart", PREFILL_END = "prefillEnd";
     private static final int CREATE_MARK = 1;
     private static final String CREATE_MARK_LABEL = "Создать отметку…";
@@ -55,7 +56,9 @@ public final class EntryEditorActivity extends JournalActivity {
     private EditText comment;
     private TextView save, delete, error, retry, delivery;
     private boolean committed;
-    private long openedEnd;
+    private boolean running;
+    private TextView stop, elapsed;
+    private final Runnable tick = this::refreshElapsed;
     private static final class ChangedEntry extends RuntimeException {}
     private AlertDialog picker;
     private AlertDialog confirmation;
@@ -66,7 +69,9 @@ public final class EntryEditorActivity extends JournalActivity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         id = getIntent().getLongExtra(ENTRY_ID, 0);
-        if (saved == null) Diagnostics.record(this, id == 0 ? Diagnostics.ENTRY_ADD : Diagnostics.ENTRY_EDIT);
+        running = getIntent().getBooleanExtra(RUNNING, false);
+        if (saved == null) Diagnostics.record(this, running ? Diagnostics.ENTRY_EDIT_RUNNING
+                : id == 0 ? Diagnostics.ENTRY_ADD : Diagnostics.ENTRY_EDIT);
         page(id == 0 ? "Новая запись" : "Изменить запись");
         draft = saved == null ? null : saved.getBundle("draft");
         zone = draft == null ? ZoneId.systemDefault() : ZoneId.of(draft.getString("zone"));
@@ -97,8 +102,9 @@ public final class EntryEditorActivity extends JournalActivity {
         }, data -> {
             if (request != loadRequest) return;
             original = data.entry();
-            if (id != 0 && (original == null || original.endTs == null)) {
-                message("Эта запись больше недоступна для изменения");
+            if (id != 0 && (original == null || (original.endTs == null) != running
+                    || (draft != null && draft.containsKey("openedStart") && !unchangedDraft()))) {
+                message("Запись изменилась. Откройте её заново.");
                 finish();
             } else {
                 showForm(data.categories());
@@ -112,7 +118,6 @@ public final class EntryEditorActivity extends JournalActivity {
 
     private void showForm(List<Category> categories) {
         body.removeAllViews();
-        if (original != null) openedEnd = draft == null ? original.endTs : draft.getLong("openedEnd", original.endTs);
         type = draft == null ? (original == null ? null : original.type) : draft.getString("type");
         subjectId = draft == null ? (original == null ? null : original.subcategoryId)
                 : (draft.containsKey("subject") ? Long.valueOf(draft.getLong("subject")) : null);
@@ -135,7 +140,8 @@ public final class EntryEditorActivity extends JournalActivity {
         add(fields, subjectRow, 0);
         LocalDate today = LocalDate.now(zone);
         start = new Boundary(fields, "Начало", "начала", original == null ? prefill(PREFILL_START) : Long.valueOf(original.startTs), today);
-        end = new Boundary(fields, "Окончание", "окончания", original == null ? prefill(PREFILL_END) : original.endTs, today);
+        if (running) showTimer(fields);
+        else end = new Boundary(fields, "Окончание", "окончания", original == null ? prefill(PREFILL_END) : original.endTs, today);
 
         String note = draft == null ? (original == null ? "" : original.comment) : draft.getString("comment");
         comment = input(this, "Комментарий", note, true);
@@ -145,10 +151,10 @@ public final class EntryEditorActivity extends JournalActivity {
         error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         error.setVisibility(View.GONE);
         add(body, error, 10);
-        save = button(this, "Сохранить", true, this::saveEntry);
+        save = button(this, "Сохранить", true, () -> saveEntry(false));
         add(body, save, 12);
         if (id != 0) {
-            if (original.calendarTarget != null || original.calendarPending == 1) {
+            if (!running && (original.calendarTarget != null || original.calendarPending == 1)) {
                 delivery = label(this, "Проверяем календарь…");
                 delivery.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
                 add(body, delivery, 14);
@@ -170,6 +176,44 @@ public final class EntryEditorActivity extends JournalActivity {
         });
         showCategories(categories);
         if (draft != null && draft.getBoolean("confirmDelete") && id != 0) confirmDelete();
+    }
+
+    private void showTimer(LinearLayout fields) {
+        if (elapsed != null) elapsed.removeCallbacks(tick);
+        LinearLayout timer = row(this);
+        timer.setBackground(bg(0xff164c3d, 0, 14, this));
+        pad(timer, 12, 8);
+        LinearLayout info = column(this);
+        add(info, text(this, "Сейчас идёт", 13, 0xffc4dcce, false), 0);
+        elapsed = text(this, "", 19, WHITE, true);
+        add(info, elapsed, 2);
+        weight(timer, info);
+        stop = button(this, "Стоп", false, () -> saveEntry(true));
+        timer.addView(stop);
+        add(fields, timer, 16);
+        refreshElapsed();
+    }
+
+    private void refreshElapsed() {
+        if (elapsed == null) return;
+        elapsed.removeCallbacks(tick);
+        try {
+            long duration = System.currentTimeMillis() - start.millis();
+            elapsed.setText(duration < 0 ? "—" : TimeMath.clock(duration));
+        } catch (IllegalArgumentException invalid) {
+            elapsed.setText("—");
+        }
+        elapsed.postDelayed(tick, 1000);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        refreshElapsed();
+    }
+
+    @Override protected void onPause() {
+        if (elapsed != null) elapsed.removeCallbacks(tick);
+        super.onPause();
     }
 
     private RadioButton kindOption(RadioGroup group, String title) {
@@ -253,7 +297,6 @@ public final class EntryEditorActivity extends JournalActivity {
         if (draft == null) {
             draft = new Bundle();
             draft.putString("zone", zone.getId());
-            draft.putLong("openedEnd", openedEnd);
         }
         draft.putString("type", created);
         draft.putBoolean("mark", true);
@@ -282,6 +325,11 @@ public final class EntryEditorActivity extends JournalActivity {
         };
     }
 
+    private void enableSave(boolean enabled) {
+        save.setEnabled(enabled);
+        if (stop != null) stop.setEnabled(enabled);
+    }
+
     private void loadSubjects() {
         int request = ++subjectRequest;
         subjectRequired = false;
@@ -289,12 +337,12 @@ public final class EntryEditorActivity extends JournalActivity {
         subjectRow.setVisibility(View.GONE);
         String selectedType = type;
         boolean needsSubjects = !mark && selectedType != null;
-        save.setEnabled(!needsSubjects && pending == null);
+        enableSave(!needsSubjects && pending == null);
         if (!needsSubjects) return;
         background(() -> Journal.get(this).dao().subcategories(selectedType), choices -> {
             if (request != subjectRequest) return;
             showSubjects(choices);
-            save.setEnabled(pending == null);
+            enableSave(pending == null);
         }, failure -> {
             if (request != subjectRequest) return;
             subjectRow.setVisibility(View.VISIBLE);
@@ -380,6 +428,7 @@ public final class EntryEditorActivity extends JournalActivity {
         }
 
         private void update() {
+            if (this == start) refreshElapsed();
             dateButton.setText(date == null ? "Дата" : DATE.format(date));
             timeButton.setText(time == null ? "Время" : TIME.format(time));
             dateButton.setContentDescription("Дата " + name + (date == null ? "" : ", " + dateButton.getText()));
@@ -424,26 +473,34 @@ public final class EntryEditorActivity extends JournalActivity {
     }
 
     @Override protected void onDestroy() {
+        if (elapsed != null) elapsed.removeCallbacks(tick);
         if (picker != null) picker.dismiss();
         if (confirmation != null) confirmation.dismiss();
         super.onDestroy();
     }
 
-    private void saveEntry() {
+    private void saveEntry(boolean stopNow) {
         if (pending != null) return;
         try {
             if (type == null) throw new IllegalArgumentException(mark ? "Выберите фоновую отметку" : "Выберите категорию занятия");
             if (subjectRequired && subjectId == null) throw new IllegalArgumentException("Выберите подкатегорию занятия");
-            long from = start.millis(), until = end.millis();
+            long from = start.millis(), now = System.currentTimeMillis();
+            String category = type;
+            String note = comment.length() == 0 ? null : comment.getText().toString();
+            Long subject = subjectId;
+            if (running) {
+                if (from > now) throw new IllegalArgumentException("Начало не может быть в будущем");
+                commit(dao -> dao.saveRunning(id, category, subject, from, note, stopNow ? now : null,
+                        stopNow ? Tracker.calendarSelection(getApplicationContext()) : null), stopNow);
+                return;
+            }
+            long until = end.millis();
             boolean originalPoint = original != null && from == original.startTs && until == original.endTs;
             if (until < from || (until == from && !originalPoint)) {
                 throw new IllegalArgumentException("Окончание должно быть позже начала");
             }
-            if (until > System.currentTimeMillis()) throw new IllegalArgumentException("Нельзя записать время в будущем");
-            String category = type;
-            String note = comment.length() == 0 ? null : comment.getText().toString();
-            Long subject = subjectId;
-            commit(dao -> dao.saveClosed(id, category, subject, from, until, note));
+            if (until > now) throw new IllegalArgumentException("Нельзя записать время в будущем");
+            commit(dao -> dao.saveClosed(id, category, subject, from, until, note), false);
         } catch (IllegalArgumentException invalid) {
             Diagnostics.record(this, Diagnostics.ENTRY_INVALID);
             showError(invalid.getMessage());
@@ -480,13 +537,14 @@ public final class EntryEditorActivity extends JournalActivity {
     private void confirmDelete() {
         confirmation = new AlertDialog.Builder(this)
                 .setTitle("Удалить запись?")
-                .setMessage(original.calendarTarget == null ? "Запись исчезнет из ленты событий."
+                .setMessage(running ? "Таймер остановится. Запись не попадёт в историю и календарь."
+                        : original.calendarTarget == null ? "Запись исчезнет из ленты событий."
                         : "Dayline удалит запись из ленты и связанного календаря.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить запись", (d, which) -> commit(dao -> {
-                    if (!dao.deleteClosed(id)) throw new IllegalStateException("Запись больше недоступна");
+                    if (!(running ? dao.deleteRunning(id) : dao.deleteClosed(id))) throw new ChangedEntry();
                     return 0L;
-                })).create();
+                }, false)).create();
         confirmation.setOnDismissListener(d -> confirmation = null);
         confirmation.show();
         confirmation.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(RED);
@@ -497,12 +555,13 @@ public final class EntryEditorActivity extends JournalActivity {
         error.setVisibility(View.VISIBLE);
     }
 
-    private void commit(java.util.function.ToLongFunction<JournalDao> action) {
+    private void commit(java.util.function.ToLongFunction<JournalDao> action, boolean stopNow) {
         if (pending != null) return;
-        save.setEnabled(false);
+        enableSave(false);
         if (retry != null) retry.setEnabled(false);
         if (delete != null) delete.setEnabled(false);
         Context app = getApplicationContext();
+        boolean stoppingMark = stopNow && mark;
         awaitWrite(CompletableFuture.supplyAsync(() -> {
             Journal journal = Journal.get(app);
             long saved = journal.runInTransaction(() -> {
@@ -510,11 +569,19 @@ public final class EntryEditorActivity extends JournalActivity {
                 if (id > 0) {
                     // A notification or widget can finish a quick restart while this form is open.
                     Entry latest = dao.entry(id);
-                    if (latest == null || latest.endTs == null || latest.endTs != openedEnd) throw new ChangedEntry();
+                    if (latest == null || !Objects.equals(latest.endTs, original.endTs)
+                            || latest.startTs != original.startTs || !latest.type.equals(original.type)
+                            || !Objects.equals(latest.subcategoryId, original.subcategoryId)
+                            || !Objects.equals(latest.comment, original.comment)) throw new ChangedEntry();
                 }
                 return action.applyAsLong(dao);
             });
-            Tracker.afterHistoryChange(app);
+            if (running && !stopNow) Tracker.afterTimerEdit(app);
+            else Tracker.afterHistoryChange(app);
+            if (stopNow) {
+                Diagnostics.record(app, stoppingMark ? Diagnostics.BACKGROUND_STOP : Diagnostics.TIMER_STOP);
+                if (saved != id) Diagnostics.record(app, Diagnostics.ENTRY_MERGE);
+            }
             Diagnostics.record(app, saved == 0 ? Diagnostics.ENTRY_DELETE : Diagnostics.ENTRY_SAVE);
             return saved;
         }));
@@ -527,19 +594,26 @@ public final class EntryEditorActivity extends JournalActivity {
             pending = null;
             if (failure == null) {
                 committed = true;
-                setResult(RESULT_OK, saved == 0 ? null : new Intent().putExtra(ENTRY_ID, saved.longValue()));
+                setResult(RESULT_OK, saved == 0 ? null : new Intent().putExtra(ENTRY_ID, saved.longValue())
+                        .putExtra(RUNNING, running));
+                finish();
+                return;
+            }
+            if (failure.getCause() instanceof ChangedEntry) {
+                message("Запись изменилась, пока форма была открыта. Откройте её заново.");
                 finish();
                 return;
             }
             if (save == null) load();
             else {
-                save.setEnabled(true);
+                enableSave(true);
                 if (retry != null) retry.setEnabled(true);
                 if (delete != null) delete.setEnabled(true);
             }
-            if (failure.getCause() instanceof ChangedEntry)
-                message("Запись изменилась, пока форма была открыта. Откройте её заново.");
-            else message("Не удалось изменить журнал. Проверьте запись и повторите попытку.");
+            if (save != null && failure.getCause() instanceof IllegalArgumentException invalid) {
+                Diagnostics.record(this, Diagnostics.ENTRY_INVALID);
+                showError(invalid.getMessage());
+            } else message("Не удалось изменить журнал. Проверьте запись и повторите попытку.");
         }));
     }
 
@@ -547,16 +621,30 @@ public final class EntryEditorActivity extends JournalActivity {
         return pending;
     }
 
+    private boolean unchangedDraft() {
+        return draft.getLong("openedStart") == original.startTs
+                && (running || draft.getLong("openedEnd") == original.endTs)
+                && Objects.equals(draft.getString("openedType"), original.type)
+                && Objects.equals(draft.getString("openedComment"), original.comment)
+                && draft.getLong("openedSubject") == (original.subcategoryId == null ? 0 : original.subcategoryId);
+    }
+
     private void captureDraft() {
         if (comment != null) {
             draft = new Bundle();
             draft.putString("zone", zone.getId());
-            draft.putLong("openedEnd", openedEnd);
+            if (original != null) {
+                draft.putLong("openedStart", original.startTs);
+                if (!running) draft.putLong("openedEnd", original.endTs);
+                draft.putString("openedType", original.type);
+                draft.putString("openedComment", original.comment);
+                if (original.subcategoryId != null) draft.putLong("openedSubject", original.subcategoryId);
+            }
             draft.putString("type", type);
             draft.putBoolean("mark", mark);
             if (subjectId != null) draft.putLong("subject", subjectId);
             start.saveTo(draft);
-            end.saveTo(draft);
+            if (!running) end.saveTo(draft);
             draft.putString("comment", comment.getText().toString());
             draft.putBoolean("confirmDelete", confirmation != null && confirmation.isShowing());
         }
